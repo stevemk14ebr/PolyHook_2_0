@@ -1,3 +1,6 @@
+// Catch2 v2 installs a first-chance Vectored Exception Handler on Windows that
+// intercepts Unicorn's internal SEH-handled guest memory/SMC faults before SEH runs.
+#define CATCH_CONFIG_NO_WINDOWS_SEH
 #define CATCH_CONFIG_RUNNER
 #include "Catch.hpp"
 #include <iostream>

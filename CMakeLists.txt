@@ -25,6 +25,8 @@ option(POLYHOOK_BUILD_SHARED_ZYDIS "Build zydis as shared libary" OFF)
 option(POLYHOOK_USE_EXTERNAL_ASMTK "Use external asmtk libary" OFF)
 option(POLYHOOK_USE_EXTERNAL_ASMJIT "Use external asmjit libary" ${POLYHOOK_USE_EXTERNAL_ASMTK})
 option(POLYHOOK_USE_EXTERNAL_ZYDIS "Use external zydis libary" OFF)
+option(POLYHOOK_USE_EXTERNAL_UNICORN "Use external unicorn library for emulator unit tests" OFF)
+option(POLYHOOK_ENABLE_UNICORN_TESTS "Enable Unicorn emulator-backed detour unit tests" ON)
 
 if(MSVC)
 	option(POLYHOOK_BUILD_STATIC_RUNTIME "Use static runtime" ON)
@@ -302,6 +304,55 @@ if(POLYHOOK_FEATURE_DETOURS)
 				${PROJECT_SOURCE_DIR}/UnitTests/${POLYHOOK_OS}/TestDetourSchemex64.cpp)
 		elseif(CMAKE_SIZEOF_VOID_P EQUAL 4) #32-bit
 			target_sources(${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/UnitTests/${POLYHOOK_OS}/TestDetourx86.cpp)
+		endif()
+
+		if(POLYHOOK_ENABLE_UNICORN_TESTS)
+			if(POLYHOOK_USE_EXTERNAL_UNICORN)
+				find_library(UNICORN_LIBRARY NAMES unicorn REQUIRED)
+				find_path(UNICORN_INCLUDE_DIR NAMES unicorn/unicorn.h REQUIRED)
+				target_link_libraries(${PROJECT_NAME} PRIVATE ${UNICORN_LIBRARY})
+				target_include_directories(${PROJECT_NAME} PRIVATE ${UNICORN_INCLUDE_DIR})
+			else()
+				include(FetchContent)
+				set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+				set(UNICORN_ARCH "x86" CACHE STRING "" FORCE)
+				set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+				set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
+				set(UNICORN_LOGGING OFF CACHE BOOL "" FORCE)
+				if(MSVC)
+					if(POLYHOOK_BUILD_STATIC_RUNTIME)
+						set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+					else()
+						set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+					endif()
+				endif()
+				set(_PLH_UC_PROBE_FLAGS "")
+				if(UNIX AND NOT APPLE AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+					set(_PLH_UC_PROBE_FLAGS "-m32")
+				endif()
+				FetchContent_Declare(
+					unicorn
+					GIT_REPOSITORY https://github.com/unicorn-engine/unicorn.git
+					GIT_TAG 2.1.4
+					GIT_SHALLOW TRUE
+					PATCH_COMMAND ${CMAKE_COMMAND}
+						-DUNICORN_CMAKELISTS=<SOURCE_DIR>/CMakeLists.txt
+						-DPLH_UNICORN_PROBE_FLAGS=${_PLH_UC_PROBE_FLAGS}
+						-P ${PROJECT_SOURCE_DIR}/cmake/patch_unicorn_32bit.cmake
+				)
+				FetchContent_MakeAvailable(unicorn)
+				target_link_libraries(${PROJECT_NAME} PRIVATE unicorn)
+				target_include_directories(${PROJECT_NAME} SYSTEM PRIVATE ${unicorn_SOURCE_DIR}/include)
+			endif()
+
+			target_sources(${PROJECT_NAME} PRIVATE
+				${PROJECT_SOURCE_DIR}/UnitTests/UnicornDetourHarness.hpp
+				${PROJECT_SOURCE_DIR}/UnitTests/UnicornDetourHarness.cpp)
+			if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+				target_sources(${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/UnitTests/TestDetourEmulatorx64.cpp)
+			elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
+				target_sources(${PROJECT_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/UnitTests/TestDetourEmulatorx86.cpp)
+			endif()
 		endif()
 	endif()
 endif()
