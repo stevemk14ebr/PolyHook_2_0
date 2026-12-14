@@ -70,6 +70,20 @@ public:
 		m_debugSet = state;
 	}
 
+	void setMemAccessor(std::shared_ptr<MemAccessor> accessor) {
+		m_memAccessor = std::move(accessor);
+	}
+
+	MemAccessor& accessor() {
+		return m_memAccessor ? *m_memAccessor : *static_cast<MemAccessor*>(this);
+	}
+
+	const MemAccessor& accessor() const {
+		return m_memAccessor
+			? *static_cast<const MemAccessor*>(m_memAccessor.get())
+			: *static_cast<const MemAccessor*>(this);
+	}
+
 #ifdef PLH_DIAGNOSTICS
 	bool hasDiagnostic(const Diagnostic diagnostic) const {
 		return static_cast<bool>(m_diagnostics & diagnostic);
@@ -83,9 +97,10 @@ public:
 protected:
 	bool m_debugSet;
 	bool m_hooked = false;
+	std::shared_ptr<MemAccessor> m_memAccessor;
 
 #ifdef PLH_DIAGNOSTICS
-	uint32_t m_diagnostics;
+	uint32_t m_diagnostics = 0;
 #endif
 };
 

@@ -11,6 +11,14 @@
 #include "polyhook2/IHook.hpp"
 #include "polyhook2/Enums.hpp"
 #include "polyhook2/Misc.hpp"
+#include "polyhook2/RangeAllocator.hpp"
+
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 
 /**
@@ -21,6 +29,40 @@
  **/
 
 namespace PLH {
+
+class DetourAllocator {
+public:
+    virtual ~DetourAllocator() = default;
+
+    virtual std::optional<uint64_t> allocate(
+        size_t size,
+        size_t alignment,
+        std::optional<uint64_t> anchor = std::nullopt,
+        uint64_t maxDistance = 0
+    ) = 0;
+
+    virtual void free(uint64_t address, size_t size) = 0;
+};
+
+class DefaultDetourAllocator final : public DetourAllocator {
+public:
+    DefaultDetourAllocator();
+
+    std::optional<uint64_t> allocate(
+        size_t size,
+        size_t alignment,
+        std::optional<uint64_t> anchor = std::nullopt,
+        uint64_t maxDistance = 0
+    ) override;
+
+    void free(uint64_t address, size_t size) override;
+
+private:
+    RangeAllocator m_rangeAllocator;
+    std::mutex m_mutex;
+    std::unordered_set<uint64_t> m_rangedAllocs;
+    std::unordered_map<uint64_t, size_t> m_alignedAllocs;
+};
 
 class Detour : public PLH::IHook {
 public:
@@ -41,6 +83,10 @@ public:
     virtual ~Detour() {
         if (m_hooked) {
             unHook();
+        } else if (m_trampoline) {
+            allocator().free(m_trampoline, m_trampolineSz);
+            m_trampoline = 0;
+            m_trampolineSz = 0;
         }
     }
 
@@ -64,6 +110,18 @@ public:
     void setMaxDepth(uint8_t maxDepth);
 
     void setIsFollowCallOnFnAddress(bool value);
+
+    void setAllocator(std::shared_ptr<DetourAllocator> alloc) {
+        m_allocator = alloc ? std::move(alloc) : std::make_shared<DefaultDetourAllocator>();
+    }
+
+    DetourAllocator& allocator() {
+        return *m_allocator;
+    }
+
+    const DetourAllocator& allocator() const {
+        return *m_allocator;
+    }
 
 
     /**
@@ -107,6 +165,7 @@ protected:
     uint16_t m_nopSize = 0;
     uint32_t m_hookSize = 0;
     bool m_isFollowCallOnFnAddress = true;  // whether follow 'CALL' destination
+    std::shared_ptr<DetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
 
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/
@@ -135,14 +194,14 @@ protected:
      */
     insts_t make_nops(uint64_t address, uint16_t size) const;
 
-    static void buildRelocationList(
+    void buildRelocationList(
         insts_t& prologue,
         uint64_t roundProlSz,
         int64_t delta,
         insts_t& instsNeedingEntry,
         insts_t& instsNeedingReloc,
         insts_t& instsNeedingTranslation
-    );
+    ) const;
 
     /**
      * Corrects displacement for IP-relative instructions
@@ -171,19 +230,19 @@ protected:
                 // Move to next entry, some jmp types can emit more than one instruction
                 jmpTblCurAddr += calcInstsSz(entry);
 
-                ZydisDisassembler::writeEncoding(entry, *this);
+                ZydisDisassembler::writeEncoding(entry, accessor());
                 jmpTblEntries.insert(jmpTblEntries.end(), entry.begin(), entry.end());
             } else if (std::find(instsNeedingReloc.begin(), instsNeedingReloc.end(), inst) != instsNeedingReloc.end()) {
                 assert(inst.hasDisplacement());
 
-                const uint64_t instsOldDest = inst.getDestination();
+                const uint64_t instsOldDest = inst.getDestination(accessor());
                 inst.setAddress(inst.getAddress() + delta);
                 inst.setDestination(instsOldDest);
             } else {
                 inst.setAddress(inst.getAddress() + delta);
             }
 
-            ZydisDisassembler::writeEncoding(inst, *this);
+            ZydisDisassembler::writeEncoding(inst, accessor());
         }
         return jmpTblEntries;
     }

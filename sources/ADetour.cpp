@@ -1,8 +1,99 @@
 #include "polyhook2/Detour/ADetour.hpp"
 
 #include <cmath>
+#include <cstddef>
+#include <limits>
 
 namespace PLH {
+
+DefaultDetourAllocator::DefaultDetourAllocator()
+    : m_rangeAllocator(8, 100) {}
+
+std::optional<uint64_t> DefaultDetourAllocator::allocate(
+    size_t size,
+    size_t alignment,
+    std::optional<uint64_t> anchor,
+    uint64_t maxDistance
+) {
+    if (anchor.has_value()) {
+        if (!boundedAllocSupported() || size > 8 || alignment > 8) {
+            return std::nullopt;
+        }
+
+        const uint64_t range = maxDistance ? maxDistance : 0x7ff80000ULL;
+        const uint64_t rawBelow = (*anchor > range) ? (*anchor - range) : 0x80000ULL;
+        const uint64_t rawAbove = (*anchor < (std::numeric_limits<uint64_t>::max() - range))
+            ? (*anchor + range)
+            : 0xfffffffffff80000ULL;
+
+        const auto max = AlignDownwards(rawAbove, getPageSize());
+        const auto min = AlignDownwards(rawBelow, getPageSize());
+
+        auto region = (uint64_t) m_rangeAllocator.allocate(min, max);
+        if (!region) {
+            return std::nullopt;
+        }
+        if (region < min || region >= max) {
+            // Workaround for WINE bug, VirtualAlloc2 does not return region in the correct range (always?)
+            // see: https://github.com/stevemk14ebr/PolyHook_2_0/pull/168
+            m_rangeAllocator.deallocate(region);
+            return std::nullopt;
+        }
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_rangedAllocs.insert(region);
+        return region;
+    }
+
+    const size_t allocSize = size ? size : 1;
+    if (alignment <= alignof(std::max_align_t)) {
+        auto* ptr = new (std::nothrow) uint8_t[allocSize];
+        if (!ptr) {
+            return std::nullopt;
+        }
+        return reinterpret_cast<uint64_t>(ptr);
+    }
+
+    void* ptr = ::operator new(allocSize, std::align_val_t{alignment}, std::nothrow);
+    if (!ptr) {
+        return std::nullopt;
+    }
+
+    const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_alignedAllocs[addr] = alignment;
+    return addr;
+}
+
+void DefaultDetourAllocator::free(uint64_t address, size_t size) {
+    if (!address) {
+        return;
+    }
+
+    size_t alignment = 0;
+    bool isRanged = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_rangedAllocs.erase(address) > 0) {
+            isRanged = true;
+        } else if (auto it = m_alignedAllocs.find(address); it != m_alignedAllocs.end()) {
+            alignment = it->second;
+            m_alignedAllocs.erase(it);
+        }
+    }
+
+    if (isRanged) {
+        m_rangeAllocator.deallocate(address);
+        return;
+    }
+
+    if (alignment) {
+        ::operator delete(reinterpret_cast<void*>(address), size ? size : 1, std::align_val_t{alignment});
+        return;
+    }
+
+    delete[] reinterpret_cast<uint8_t*>(address);
+}
 
 uint8_t Detour::getMaxDepth() const {
     return m_maxDepth;
@@ -96,8 +187,8 @@ bool Detour::followJmp(insts_t& functionInsts, const uint8_t curDepth) { // NOLI
         return false;
     }
 
-    const uint64_t dest = firstInst.getDestination();
-    functionInsts = m_disasm.disassemble(dest, dest, dest + 100, *this);
+    const uint64_t dest = firstInst.getDestination(accessor());
+    functionInsts = m_disasm.disassemble(dest, dest, dest + 100, accessor());
     return followJmp(functionInsts, curDepth + 1); // recurse
 }
 
@@ -139,7 +230,7 @@ void Detour::buildRelocationList(
     insts_t& instsNeedingEntry,
     insts_t& instsNeedingReloc,
     insts_t& instsNeedingTranslation
-) {
+) const {
     assert(instsNeedingEntry.empty());
     assert(instsNeedingReloc.empty());
     assert(!prologue.empty());
@@ -156,20 +247,20 @@ void Detour::buildRelocationList(
         const auto absDelta = (uint64_t) std::llabs(delta);
 
         // types that change control flow
-        if (inst.isBranching() &&
-            (inst.getDestination() < prolStart ||
-             inst.getDestination() > prolStart + roundProlSz)) {
-
-            //indirect-call always needs an entry (only a dest-holder)
-            //its destination cannot be used for relocating since it is already dereferenced.(ref: inst.getDestination)
-            if (inst.isCalling() && inst.isIndirect()) {
-                instsNeedingEntry.push_back(inst);
-            } else {
-                // can inst just be re-encoded or do we need a tbl entry
-                if (absDelta > maxInstDisp) {
+        if (inst.isBranching()) {
+            const uint64_t dest = inst.getDestination(accessor());
+            if (dest < prolStart || dest > prolStart + roundProlSz) {
+                //indirect-call always needs an entry (only a dest-holder)
+                //its destination cannot be used for relocating since it is already dereferenced.(ref: inst.getDestination)
+                if (inst.isCalling() && inst.isIndirect()) {
                     instsNeedingEntry.push_back(inst);
                 } else {
-                    instsNeedingReloc.push_back(inst);
+                    // can inst just be re-encoded or do we need a tbl entry
+                    if (absDelta > maxInstDisp) {
+                        instsNeedingEntry.push_back(inst);
+                    } else {
+                        instsNeedingReloc.push_back(inst);
+                    }
                 }
             }
         }
@@ -197,12 +288,13 @@ bool Detour::unHook() {
         return false;
     }
 
-    MemoryProtector prot(m_fnAddress, calcInstsSz(m_originalInsts), ProtFlag::R | ProtFlag::W | ProtFlag::X, *this);
-    ZydisDisassembler::writeEncoding(m_originalInsts, *this);
+    MemoryProtector prot(m_fnAddress, calcInstsSz(m_originalInsts), ProtFlag::R | ProtFlag::W | ProtFlag::X, accessor());
+    ZydisDisassembler::writeEncoding(m_originalInsts, accessor());
 
     if (m_trampoline) {
-        delete[](uint8_t*) m_trampoline;
+        allocator().free(m_trampoline, m_trampolineSz);
         m_trampoline = 0;
+        m_trampolineSz = 0;
     }
 
     // This code requires that m_userTrampVar is static or has global lifetime.
@@ -219,8 +311,8 @@ bool Detour::unHook() {
 }
 
 bool Detour::reHook() {
-    MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, *this);
-    ZydisDisassembler::writeEncoding(m_hookInsts, *this);
+    MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, accessor());
+    ZydisDisassembler::writeEncoding(m_hookInsts, accessor());
 
     // Nop the space between jmp and end of prologue
     if (m_hookSize < m_nopProlOffset) {
@@ -229,7 +321,7 @@ bool Detour::reHook() {
     }
 
     const auto nops = make_nops(m_fnAddress + m_nopProlOffset, m_nopSize);
-    ZydisDisassembler::writeEncoding(nops, *this);
+    ZydisDisassembler::writeEncoding(nops, accessor());
 
     return true;
 }
@@ -288,7 +380,7 @@ std::optional<insts_t> Detour::getRoutineReturningSP(const Instruction& callInst
     const uint64_t routineAddress = callInst.getRelativeDestination();
 
     if ( // routine must not be const to enable automatic move
-        auto routine = m_disasm.disassemble(routineAddress, routineAddress, routineAddress + 4, *this);
+        auto routine = m_disasm.disassemble(routineAddress, routineAddress, routineAddress + 4, accessor());
         routine.size() == 2 &&
         routine[0].getMnemonic() == "mov" && routine[0].hasRegister() && routine[0].isReadingSP() &&
         routine[1].getMnemonic() == "ret"
@@ -310,7 +402,7 @@ bool Detour::isCallInlineReturningSP(const Instruction& callInst) {
 
     const uint64_t nextAddress = callInst.getRelativeDestination();
 
-    const auto nextInst = m_disasm.disassemble(nextAddress, nextAddress, nextAddress + 1, *this);
+    const auto nextInst = m_disasm.disassemble(nextAddress, nextAddress, nextAddress + 1, accessor());
 
     return
         nextInst.size() == 1 &&

@@ -24,12 +24,25 @@ using std::string;
 using namespace asmjit;
 
 x64Detour::x64Detour(const uint64_t fnAddress, const uint64_t fnCallback, uint64_t* userTrampVar) :
-    Detour(fnAddress, fnCallback, userTrampVar, getArchType()), m_allocator(8, 100) {}
+    Detour(fnAddress, fnCallback, userTrampVar, getArchType()) {}
+
+void x64Detour::freeAllocations() {
+    if (m_valloc2_region) {
+        allocator().free(*m_valloc2_region, 8);
+        m_valloc2_region = {};
+    }
+
+    for (const auto& alloc : m_translationAllocations) {
+        allocator().free(alloc.address, alloc.size);
+    }
+    m_translationAllocations.clear();
+}
 
 x64Detour::~x64Detour() {
-    if (m_valloc2_region) {
-        m_allocator.deallocate(*m_valloc2_region);
-        m_valloc2_region = {};
+    if (m_hooked) {
+        unHook();
+    } else {
+        freeAllocations();
     }
 }
 
@@ -131,9 +144,9 @@ optional<uint64_t> x64Detour::findNearestCodeCave(uint64_t address) {
     // [0xc3 | 0xC2 ? ? ? ? ] & 660f1f840000000000
 
     // Search 2GB below
-    for (uint64_t search = address - chunkSize; (search + chunkSize) >= calc_2gb_below(address); search -= chunkSize) {
+    for (uint64_t search = address - chunkSize; (search + chunkSize) >= calc_2gb_below(address);) {
         size_t read = 0;
-        if (safe_mem_read(search, (uint64_t) data, chunkSize, read)) {
+        if (accessor().safe_mem_read(search, (uint64_t) data, chunkSize, read)) {
             assert(read <= chunkSize);
             if (read == 0 || read < SIZE)
                 continue;
@@ -163,12 +176,16 @@ optional<uint64_t> x64Detour::findNearestCodeCave(uint64_t address) {
                 }
             }
         }
+        if (search < chunkSize) {
+            break;
+        }
+        search -= chunkSize;
     }
 
     // Search 2GB above
     for (uint64_t search = address; (search + chunkSize) < calc_2gb_above(address); search += chunkSize) {
         size_t read = 0;
-        if (safe_mem_read(search, (uint64_t) data, chunkSize, read)) {
+        if (accessor().safe_mem_read(search, (uint64_t) data, chunkSize, read)) {
 //            uint32_t contiguousInt3 = 0;
 //            uint32_t contiguousNop = 0;
 
@@ -210,28 +227,30 @@ optional<uint64_t> x64Detour::findNearestCodeCave(uint64_t address) {
 
 std::optional<insts_t> x64Detour::make_inplace_trampoline(const uint64_t base_address, const builder_fn_t& builder) {
     CodeHolder code;
-    code.init(m_asmjit_rt.environment(), base_address);
+    code.init(Environment{Arch::kX64}, base_address);
     x86::Assembler a(&code);
 
     builder(a);
 
-    uint64_t trampoline_address;
-	if (const auto error = m_asmjit_rt.add(&trampoline_address, &code)) {
-        const auto message = std::string("Failed to generate in-place trampoline: ")
+    if (const auto error = code.flatten()) {
+        const auto message = std::string("Failed to flatten in-place trampoline: ")
                              + asmjit::DebugUtils::errorAsString(error);
         PLH::Log::log(message, PLH::ErrorLevel::SEV);
         return {};
     }
 
-    const auto trampoline_end = trampoline_address + code.codeSize();
-    auto hookInsts = m_disasm.disassemble(trampoline_address, trampoline_address, trampoline_end, *this);
-    // Fix the addresses
-    auto current_address = base_address;
-    for (auto& inst: hookInsts) {
-        inst.setAddress(current_address);
-        current_address += inst.size();
+    const size_t codeSize = code.codeSize();
+    std::vector<uint8_t> buffer(codeSize);
+    if (const auto error = code.copyFlattenedData(buffer.data(), codeSize)) {
+        const auto message = std::string("Failed to copy in-place trampoline: ")
+                             + asmjit::DebugUtils::errorAsString(error);
+        PLH::Log::log(message, PLH::ErrorLevel::SEV);
+        return {};
     }
-    return hookInsts;
+
+    MemAccessor hostAccessor;
+    const auto bufStart = reinterpret_cast<uint64_t>(buffer.data());
+    return m_disasm.disassemble(bufStart, base_address, base_address + codeSize, hostAccessor);
 }
 
 
@@ -271,21 +290,23 @@ bool x64Detour::fitHookInstsIntoPrologue(
 	m_hookSize = (uint32_t) roundProlSz;
 	m_nopProlOffset = (uint16_t) minProlSz;
 
-	Log::log("Prologue to overwrite:\n" + instsToStr(prologue) + "\n", ErrorLevel::INFO);
+	Log::log("Prologue to overwrite:\n" + instsToStr(prologue, accessor()) + "\n", ErrorLevel::INFO);
 
 	// copy all the prologue stuff to trampoline
 	insts_t jmpTblOpt;
 	if (!makeTrampoline(prologue, jmpTblOpt)) {
+		m_originalInsts.clear();
+		m_hookInsts.clear();
 		return false;
 	}
 
 	Log::log("m_trampoline: " + int_to_hex(m_trampoline) + "\n", ErrorLevel::INFO);
 	Log::log("m_trampolineSz: " + int_to_hex(m_trampolineSz) + "\n", ErrorLevel::INFO);
 
-	auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, *this);
-	Log::log("Trampoline:\n" + instsToStr(tramp_instructions) + "\n", ErrorLevel::INFO);
+	auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, accessor());
+	Log::log("Trampoline:\n" + instsToStr(tramp_instructions, accessor()) + "\n", ErrorLevel::INFO);
 	if (!jmpTblOpt.empty()) {
-		Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt) + "\n", ErrorLevel::INFO);
+		Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n", ErrorLevel::INFO);
 	}
 
 	return true;
@@ -293,32 +314,24 @@ bool x64Detour::fitHookInstsIntoPrologue(
 
 bool x64Detour::allocate_jump_to_callback(const insts_t& originalInsts) {
     // Insert valloc description
-    if (m_detourScheme & detour_scheme_t::VALLOC2 && boundedAllocSupported()) {
+    if (m_detourScheme & detour_scheme_t::VALLOC2) {
         Log::log(std::format("Trying scheme: {}", printDetourScheme(detour_scheme_t::VALLOC2)), ErrorLevel::INFO);
 
-        auto max = AlignDownwards(calc_2gb_above(m_fnAddress), getPageSize());
-        auto min = AlignDownwards(calc_2gb_below(m_fnAddress), getPageSize());
-
         // each block is m_blocksize (8) at the time of writing. Do not write more than this.
-        auto region = (uint64_t) m_allocator.allocate(min, max);
+        auto region = allocator().allocate(8, 8, m_fnAddress, 0x7ff80000ULL);
         if (!region) {
             Log::log("VirtualAlloc2 failed to find a region near function", ErrorLevel::WARN);
-        } else if (region < min || region >= max) {
-            // Workaround for WINE bug, VirtualAlloc2 does not return region in the correct range (always?)
-            // see: https://github.com/stevemk14ebr/PolyHook_2_0/pull/168
-            m_allocator.deallocate(region);
-            region = 0;
-            Log::log("VirtualAlloc2 failed allocate within requested range", ErrorLevel::WARN);
             // intentionally try other schemes.
         } else {
-        	const auto hookInsts = makex64MinimumJump(m_fnAddress, m_fnCallback, region);
+        	const auto hookInsts = makex64MinimumJump(m_fnAddress, m_fnCallback, *region);
 
         	if (fitHookInstsIntoPrologue(originalInsts, hookInsts, detour_scheme_t::VALLOC2)) {
-        		MemoryProtector region_protector(region, 8, ProtFlag::RWX, *this, false);
-        		m_valloc2_region = region;
+        		MemoryProtector region_protector(*region, 8, ProtFlag::RWX, accessor(), false);
+        		m_valloc2_region = *region;
 
         		return true;
         	}
+            allocator().free(*region, 8);
         }
     }
 
@@ -350,7 +363,7 @@ bool x64Detour::allocate_jump_to_callback(const insts_t& originalInsts) {
 			Log::log(std::format("Found code cave at: {}", (void*) *cave), ErrorLevel::INFO);
 			const auto hookInsts = makex64MinimumJump(m_fnAddress, m_fnCallback, *cave);
 			if (fitHookInstsIntoPrologue(originalInsts, hookInsts, detour_scheme_t::CODE_CAVE)) {
-				MemoryProtector cave_protector(*cave, 8, ProtFlag::RWX, *this, false);
+				MemoryProtector cave_protector(*cave, 8, ProtFlag::RWX, accessor(), false);
 
 				return true;
 			}
@@ -388,8 +401,8 @@ bool x64Detour::allocate_jump_to_callback(const insts_t& originalInsts) {
 bool x64Detour::hook() {
     Log::log("m_fnAddress: " + int_to_hex(m_fnAddress) + "\n", ErrorLevel::INFO);
 
-    insts_t insts = m_disasm.disassemble(m_fnAddress, m_fnAddress, m_fnAddress + 100, *this);
-    Log::log("Original function:\n" + instsToStr(insts) + "\n", ErrorLevel::INFO);
+    insts_t insts = m_disasm.disassemble(m_fnAddress, m_fnAddress, m_fnAddress + 100, accessor());
+    Log::log("Original function:\n" + instsToStr(insts, accessor()) + "\n", ErrorLevel::INFO);
 
     if (insts.empty()) {
         Log::log("Disassembler unable to decode any valid instructions", ErrorLevel::SEV);
@@ -412,11 +425,11 @@ bool x64Detour::hook() {
 
     *m_userTrampVar = m_trampoline;
 
-    Log::log("Hook instructions: \n" + instsToStr(m_hookInsts) + "\n", ErrorLevel::INFO);
+    Log::log("Hook instructions: \n" + instsToStr(m_hookInsts, accessor()) + "\n", ErrorLevel::INFO);
 	// We must not unset protections on destroy, since this will remove the Write permission
 	// that might be used by other instructions allocated within the same memory mapping
-    MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, *this, false);
-    ZydisDisassembler::writeEncoding(m_hookInsts, *this);
+    MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, accessor(), false);
+    ZydisDisassembler::writeEncoding(m_hookInsts, accessor());
 
     Log::log("Hook size: " + std::to_string(m_hookSize) + "\n", ErrorLevel::INFO);
     Log::log("Prologue offset: " + std::to_string(m_nopProlOffset) + "\n", ErrorLevel::INFO);
@@ -425,7 +438,7 @@ bool x64Detour::hook() {
     assert(m_hookSize >= m_nopProlOffset);
     m_nopSize = (uint16_t) (m_hookSize - m_nopProlOffset);
     const auto nops = make_nops(m_fnAddress + m_nopProlOffset, m_nopSize);
-    ZydisDisassembler::writeEncoding(nops, *this);
+    ZydisDisassembler::writeEncoding(nops, accessor());
 
     m_hooked = true;
     return true;
@@ -433,10 +446,7 @@ bool x64Detour::hook() {
 
 bool x64Detour::unHook() {
     bool status = Detour::unHook();
-    if (m_valloc2_region) {
-        m_allocator.deallocate(*m_valloc2_region);
-        m_valloc2_region = {};
-    }
+    freeAllocations();
     return status;
 }
 
@@ -622,7 +632,7 @@ std::vector<string> generateAbsoluteJump(uint64_t destination, uint16_t stack_cl
 optional<uint64_t> x64Detour::generateTranslationRoutine(const Instruction& instruction, uint64_t resume_address) {
     // AsmTK parses strings for AsmJit, which generates the binary code.
     CodeHolder code;
-    code.init(m_asmjit_rt.environment());
+    code.init(Environment{Arch::kX64});
 
     x86::Assembler assembler(&code);
     asmtk::AsmParser parser(&assembler);
@@ -658,7 +668,7 @@ optional<uint64_t> x64Detour::generateTranslationRoutine(const Instruction& inst
         translation.emplace_back("push " + address_register);
 
         // Load the destination address into the address holder register
-        const auto destination = int_to_hex(instruction.getDestination());
+        const auto destination = int_to_hex(instruction.getDestination(accessor()));
         translation.emplace_back("mov " + address_register + ", " + destination);
 
         // Load the destination content into scratch register
@@ -697,12 +707,41 @@ optional<uint64_t> x64Detour::generateTranslationRoutine(const Instruction& inst
         return {};
     }
 
-    // Generate the binary code via AsmJit
-    uint64_t translation_address = 0;
-    if (auto error = m_asmjit_rt.add(&translation_address, &code)) {
-        Log::log(string("AsmJit error: ") + DebugUtils::errorAsString(error), ErrorLevel::SEV);
+    // Generate the binary code via AsmJit, allocate target memory, relocate, and write through accessor
+    if (auto error = code.flatten()) {
+        Log::log(string("AsmJit flatten error: ") + DebugUtils::errorAsString(error), ErrorLevel::SEV);
         return {};
     }
+
+    const size_t codeSize = code.codeSize();
+    auto optAddr = allocator().allocate(codeSize, 16);
+    if (!optAddr) {
+        Log::log("Failed to allocate memory for translation routine", ErrorLevel::SEV);
+        return {};
+    }
+    const uint64_t translation_address = *optAddr;
+
+    if (auto error = code.relocateToBase(translation_address)) {
+        allocator().free(translation_address, codeSize);
+        Log::log(string("AsmJit relocate error: ") + DebugUtils::errorAsString(error), ErrorLevel::SEV);
+        return {};
+    }
+
+    std::vector<uint8_t> flattened(codeSize);
+    if (auto error = code.copyFlattenedData(flattened.data(), codeSize)) {
+        allocator().free(translation_address, codeSize);
+        Log::log(string("AsmJit copy error: ") + DebugUtils::errorAsString(error), ErrorLevel::SEV);
+        return {};
+    }
+
+    if (!accessor().mem_copy(translation_address, reinterpret_cast<uint64_t>(flattened.data()), codeSize)) {
+        allocator().free(translation_address, codeSize);
+        Log::log("Failed to copy translation routine into target memory", ErrorLevel::SEV);
+        return {};
+    }
+
+    MemoryProtector prot(translation_address, codeSize, ProtFlag::RWX, accessor(), false);
+    m_translationAllocations.push_back({translation_address, codeSize});
 
     Log::log("Translation address: " + int_to_hex(translation_address) + "\n", ErrorLevel::INFO);
 
@@ -753,24 +792,25 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
     // prol + jmp back to prol + N * jmpEntries + align pad
     m_trampolineSz = (uint16_t) (prolSz + jmp_size * (1 + neededEntryCount) + alignment_pad_size);
 
-    // allocate new trampoline before deleting old to increase odds of new mem address
-    auto tmpTrampoline = (uint64_t) new uint8_t[m_trampolineSz];
-    if (m_trampoline) {
-        delete[] (uint8_t*) m_trampoline;
+    auto optTramp = allocator().allocate(m_trampolineSz, 8);
+    if (!optTramp) {
+        Log::log("Failed to allocate trampoline memory", ErrorLevel::SEV);
+        m_trampolineSz = 0;
+        return false;
     }
 
-    m_trampoline = tmpTrampoline;
+    m_trampoline = *optTramp;
     delta = m_trampoline - prolStart;
 
     buildRelocationList(prologue, prolSz, delta, instsNeedingEntry, instsNeedingReloc, instsNeedingTranslation);
     if(!instsNeedingEntry.empty()) {
-        Log::log("Instructions needing entry:\n" + instsToStr(instsNeedingEntry) + "\n", ErrorLevel::INFO);
+        Log::log("Instructions needing entry:\n" + instsToStr(instsNeedingEntry, accessor()) + "\n", ErrorLevel::INFO);
     }
     if(!instsNeedingReloc.empty()) {
-        Log::log("Instructions needing relocation:\n" + instsToStr(instsNeedingReloc) + "\n", ErrorLevel::INFO);
+        Log::log("Instructions needing relocation:\n" + instsToStr(instsNeedingReloc, accessor()) + "\n", ErrorLevel::INFO);
     }
     if(!instsNeedingTranslation.empty()) {
-        Log::log("Instructions needing translation:\n" + instsToStr(instsNeedingTranslation) + "\n", ErrorLevel::INFO);
+        Log::log("Instructions needing translation:\n" + instsToStr(instsNeedingTranslation, accessor()) + "\n", ErrorLevel::INFO);
         PLH_SET_DIAGNOSTIC(Diagnostic::TranslatedInstructions);
     }
 
@@ -782,6 +822,10 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
         const uint64_t resume_address = m_trampoline + inst_offset + instruction.size();
         auto opt_translation_address = generateTranslationRoutine(instruction, resume_address);
         if (!opt_translation_address) {
+            freeAllocations();
+            allocator().free(m_trampoline, m_trampolineSz);
+            m_trampoline = 0;
+            m_trampolineSz = 0;
             return false;
         }
 
@@ -810,7 +854,7 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
         }
     }
 
-    MemoryProtector prot(m_trampoline, m_trampolineSz, ProtFlag::R | ProtFlag::W | ProtFlag::X, *this, false);
+    MemoryProtector prot(m_trampoline, m_trampolineSz, ProtFlag::R | ProtFlag::W | ProtFlag::X, accessor(), false);
 
     // Insert jmp from trampoline -> prologue after overwritten section
     const uint64_t jmpToProlAddr = m_trampoline + prolSz;
@@ -820,8 +864,8 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
     const uint64_t jmpHolderCurAddr = (trampoline_end - destHldrSz) & ~alignment_pad_size;
     const auto jmpToProl = makex64MinimumJump(jmpToProlAddr, prolStart + prolSz, jmpHolderCurAddr);
 
-    Log::log("Jmp To Prol:\n" + instsToStr(jmpToProl) + "\n", ErrorLevel::INFO);
-    ZydisDisassembler::writeEncoding(jmpToProl, *this);
+    Log::log("Jmp To Prol:\n" + instsToStr(jmpToProl, accessor()) + "\n", ErrorLevel::INFO);
+    ZydisDisassembler::writeEncoding(jmpToProl, accessor());
 
     // each jmp tbl entries holder is one slot down from the previous (lambda holds state)
     const auto makeJmpFn = [&, captureAddress = jmpHolderCurAddr](uint64_t a, Instruction& inst) mutable {
@@ -831,7 +875,7 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
         // move inst to trampoline and point instruction to entry
         const bool isIndirectCall = inst.isCalling() && inst.isIndirect();
         const bool isAbsJmp = vector_contains(instsNeedingAbsJmps, inst);
-        auto oldDest = isAbsJmp ? inst.getAbsoluteDestination() : inst.getDestination();
+        auto oldDest = isAbsJmp ? inst.getAbsoluteDestination() : inst.getDestination(accessor());
         inst.setAddress(inst.getAddress() + delta);
         inst.setDestination(isIndirectCall ? captureAddress : a);
 

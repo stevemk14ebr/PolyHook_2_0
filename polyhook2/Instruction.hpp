@@ -63,7 +63,7 @@ public:
 	/**Get the address of where the instruction points if it's a branching instruction
 	* @Notes: Handles eip/rip & immediate branches correctly
 	* **/
-	uint64_t getDestination() const {
+	uint64_t getDestination(const MemAccessor& accessor) const {
 		uint64_t dest = isDisplacementRelative() ? getRelativeDestination() : getAbsoluteDestination();
 
 		// ff 25 00 00 00 00 goes from jmp qword ptr [rip + 0] to jmp word ptr [rip + 0] on x64 -> x86
@@ -71,14 +71,18 @@ public:
 			size_t read = 0;
 			if (m_mode == Mode::x64) {
 				// *(uint64_t*)dest;
-				m_accessor.safe_mem_read(dest, (uint64_t)&dest, sizeof(uint64_t), read);
+				accessor.safe_mem_read(dest, (uint64_t)&dest, sizeof(uint64_t), read);
 			} else {
 				// *(uint32_t*)dest;
 				dest &= 0x00000000FFFFFFFF;
-				m_accessor.safe_mem_read(dest, (uint64_t)&dest, sizeof(uint32_t), read);
+				accessor.safe_mem_read(dest, (uint64_t)&dest, sizeof(uint32_t), read);
 			}
 		}
 		return dest;
+	}
+
+	uint64_t getDestination() const {
+		return getDestination(m_accessor);
 	}
 
 	void setDestination(const uint64_t dest) {
@@ -361,6 +365,9 @@ private:
 	UID m_uid;
 
 	inline static MemAccessor m_accessor;
+
+	friend inline std::ostream& printInst(std::ostream& os, const PLH::Instruction& obj, const MemAccessor& accessor);
+	friend inline std::ostream& operator<<(std::ostream& os, const PLH::Instruction& obj);
 };
 static_assert(std::is_nothrow_move_constructible<Instruction>::value, "PLH::Instruction should be noexcept move constructible");
 
@@ -368,7 +375,7 @@ inline bool operator==(const Instruction& lhs, const Instruction& rhs) {
 	return lhs.getUID() == rhs.getUID();
 }
 
-inline std::ostream& operator<<(std::ostream& os, const PLH::Instruction& obj) {
+inline std::ostream& printInst(std::ostream& os, const PLH::Instruction& obj, const MemAccessor& accessor) {
 	std::stringstream byteStream;
 	for (std::size_t i = 0; i < obj.size(); i++)
 		byteStream << std::hex << std::setfill('0') << std::setw(2) << (unsigned)obj.getBytes()[i] << " ";
@@ -378,9 +385,13 @@ inline std::ostream& operator<<(std::ostream& os, const PLH::Instruction& obj) {
 	os << obj.getFullName();
 
 	if (obj.hasDisplacement() && obj.isDisplacementRelative())
-		os << " -> " << obj.getDestination();
+		os << " -> " << obj.getDestination(accessor);
 	os << std::dec;
 	return os;
+}
+
+inline std::ostream& operator<<(std::ostream& os, const PLH::Instruction& obj) {
+	return printInst(os, obj, Instruction::m_accessor);
 }
 
 typedef std::vector<Instruction> insts_t;
@@ -392,19 +403,28 @@ inline uint16_t calcInstsSz(const insts_t& insts) {
 	return sz;
 }
 
-template<typename T>
-std::string instsToStr(const T& container) {
-	std::stringstream ss;
-	printInsts(ss, container);
-	return ss.str();
-}
-
 template <typename T>
 inline std::ostream& printInsts(std::ostream& out, const T& container) {
 	for (auto ii = container.cbegin(); ii != container.cend(); ++ii) {
 		out << *ii << std::endl;
 	}
 	return out;
+}
+
+template<typename T>
+std::string instsToStr(const T& container, const MemAccessor& accessor) {
+	std::stringstream ss;
+	for (auto ii = container.cbegin(); ii != container.cend(); ++ii) {
+		printInst(ss, *ii, accessor) << std::endl;
+	}
+	return ss.str();
+}
+
+template<typename T>
+std::string instsToStr(const T& container) {
+	std::stringstream ss;
+	printInsts(ss, container);
+	return ss.str();
 }
 
 inline std::ostream& operator<<(std::ostream& os, const std::vector<Instruction>& v) { return printInsts(os, v); }

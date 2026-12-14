@@ -76,12 +76,12 @@ public:
 		return m_branchMap;
 	}
 
-	void addToBranchMap(PLH::insts_t& insVec, const PLH::Instruction& inst)
+	void addToBranchMap(PLH::insts_t& insVec, const PLH::Instruction& inst, const MemAccessor& accessor)
 	{
 		if (inst.isBranching()) {
 			// search back, check if new instruction points to older ones (one to one)
 			auto destInst = std::find_if(insVec.begin(), insVec.end(), [&](const Instruction& oldIns) {
-				return oldIns.getAddress() == inst.getDestination();
+				return oldIns.getAddress() == inst.getDestination(accessor);
 			});
 
 			if (destInst != insVec.end()) {
@@ -91,10 +91,16 @@ public:
 
 		// search forward, check if old instructions now point to new one (many to one possible)
 		for (const Instruction& oldInst : insVec) {
-			if (oldInst.isBranching() && oldInst.hasDisplacement() && oldInst.getDestination() == inst.getAddress()) {
+			if (oldInst.isBranching() && oldInst.hasDisplacement() && oldInst.getDestination(accessor) == inst.getAddress()) {
 				updateBranchMap(inst.getAddress(), oldInst);
 			}
 		}
+	}
+
+	void addToBranchMap(PLH::insts_t& insVec, const PLH::Instruction& inst)
+	{
+		MemAccessor defaultAccessor;
+		addToBranchMap(insVec, inst, defaultAccessor);
 	}
 
 	inline Mode getMode() const {
