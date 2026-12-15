@@ -70,8 +70,12 @@ public:
 		m_debugSet = state;
 	}
 
-	void setMemAccessor(std::shared_ptr<MemAccessor> accessor) {
+	bool setMemAccessor(std::shared_ptr<MemAccessor> accessor) {
+		if (m_hooked) {
+			return false;
+		}
 		m_memAccessor = std::move(accessor);
+		return true;
 	}
 
 	MemAccessor& accessor() {

@@ -9,6 +9,10 @@ namespace PLH {
 DefaultDetourAllocator::DefaultDetourAllocator()
     : m_rangeAllocator(8, 100) {}
 
+bool DefaultDetourAllocator::supportsBoundedAllocation() const {
+    return boundedAllocSupported();
+}
+
 std::optional<uint64_t> DefaultDetourAllocator::allocate(
     size_t size,
     size_t alignment,

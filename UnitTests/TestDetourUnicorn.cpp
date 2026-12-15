@@ -183,7 +183,7 @@ private:
     mutable std::vector<ProtectCall> m_protectCalls;
 };
 
-class UnicornDetourAllocator final : public PLH::DetourAllocator {
+class UnicornDetourAllocator final : public PLH::IDetourAllocator {
 public:
     struct AllocBlock {
         uint64_t addr;
@@ -194,6 +194,10 @@ public:
 
     UnicornDetourAllocator(uc_engine* uc, uint64_t allocBase)
         : m_uc(uc), m_allocCursor(alignUp(allocBase)) {}
+
+    bool supportsBoundedAllocation() const override {
+        return true;
+    }
 
     // Fail the N-th allocation (1-based) to test error handling cleanly, or 0 for unlimited.
     void failAtAllocation(size_t nth) {
@@ -970,6 +974,35 @@ TEST_CASE("Unicorn emulated x86Detour lifecycle, #215, and #217", "[Unicorn][x86
         REQUIRE(detour.unHook() == true);
         REQUIRE(h.alloc->liveAllocCount() == 0);
     }
+
+    SECTION("setMemAccessor and setAllocator are rejected while hooked") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase;
+        h.writeCallbackStub();
+
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x42);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        REQUIRE(detour.setMemAccessor(h.mem) == true);
+        REQUIRE(detour.setAllocator(h.alloc) == true);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+        REQUIRE(detour.hook() == true);
+
+        auto otherMem = std::make_shared<UnicornMemAccessor>(h.uc);
+        auto otherAlloc = std::make_shared<UnicornDetourAllocator>(h.uc, 0x280000000ULL);
+        REQUIRE(detour.setMemAccessor(otherMem) == false);
+        REQUIRE(detour.setAllocator(otherAlloc) == false);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(detour.setMemAccessor(otherMem) == true);
+        REQUIRE(detour.setAllocator(otherAlloc) == true);
+    }
 }
 
 TEST_CASE("Unicorn emulated DetourAllocator failure and cleanup behavior", "[Unicorn][DetourAllocator]") {
@@ -1040,5 +1073,34 @@ TEST_CASE("Unicorn emulated DetourAllocator failure and cleanup behavior", "[Uni
         h.attach(detour);
         REQUIRE(detour.hook() == false);
         REQUIRE(h.alloc->liveAllocCount() == 0);
+    }
+
+    SECTION("setMemAccessor and setAllocator are rejected while hooked") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase;
+        h.writeCallbackStub();
+
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x42);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        REQUIRE(detour.setMemAccessor(h.mem) == true);
+        REQUIRE(detour.setAllocator(h.alloc) == true);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+        REQUIRE(detour.hook() == true);
+
+        auto otherMem = std::make_shared<UnicornMemAccessor>(h.uc);
+        auto otherAlloc = std::make_shared<UnicornDetourAllocator>(h.uc, 0x280000000ULL);
+        REQUIRE(detour.setMemAccessor(otherMem) == false);
+        REQUIRE(detour.setAllocator(otherAlloc) == false);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(detour.setMemAccessor(otherMem) == true);
+        REQUIRE(detour.setAllocator(otherAlloc) == true);
     }
 }

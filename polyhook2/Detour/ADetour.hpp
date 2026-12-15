@@ -30,9 +30,13 @@
 
 namespace PLH {
 
-class DetourAllocator {
+class IDetourAllocator {
 public:
-    virtual ~DetourAllocator() = default;
+    virtual ~IDetourAllocator() = default;
+
+    virtual bool supportsBoundedAllocation() const {
+        return true;
+    }
 
     virtual std::optional<uint64_t> allocate(
         size_t size,
@@ -44,9 +48,11 @@ public:
     virtual void free(uint64_t address, size_t size) = 0;
 };
 
-class DefaultDetourAllocator final : public DetourAllocator {
+class DefaultDetourAllocator final : public IDetourAllocator {
 public:
     DefaultDetourAllocator();
+
+    bool supportsBoundedAllocation() const override;
 
     std::optional<uint64_t> allocate(
         size_t size,
@@ -111,15 +117,19 @@ public:
 
     void setIsFollowCallOnFnAddress(bool value);
 
-    void setAllocator(std::shared_ptr<DetourAllocator> alloc) {
+    bool setAllocator(std::shared_ptr<IDetourAllocator> alloc) {
+        if (m_hooked) {
+            return false;
+        }
         m_allocator = alloc ? std::move(alloc) : std::make_shared<DefaultDetourAllocator>();
+        return true;
     }
 
-    DetourAllocator& allocator() {
+    IDetourAllocator& allocator() {
         return *m_allocator;
     }
 
-    const DetourAllocator& allocator() const {
+    const IDetourAllocator& allocator() const {
         return *m_allocator;
     }
 
@@ -165,7 +175,7 @@ protected:
     uint16_t m_nopSize = 0;
     uint32_t m_hookSize = 0;
     bool m_isFollowCallOnFnAddress = true;  // whether follow 'CALL' destination
-    std::shared_ptr<DetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
+    std::shared_ptr<IDetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
 
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/

@@ -144,7 +144,7 @@ optional<uint64_t> x64Detour::findNearestCodeCave(uint64_t address) {
     // [0xc3 | 0xC2 ? ? ? ? ] & 660f1f840000000000
 
     // Search 2GB below
-    for (uint64_t search = address - chunkSize; (search + chunkSize) >= calc_2gb_below(address);) {
+    for (uint64_t search = address - chunkSize; (search + chunkSize) >= calc_2gb_below(address); search -= chunkSize) {
         size_t read = 0;
         if (accessor().safe_mem_read(search, (uint64_t) data, chunkSize, read)) {
             assert(read <= chunkSize);
@@ -176,10 +176,6 @@ optional<uint64_t> x64Detour::findNearestCodeCave(uint64_t address) {
                 }
             }
         }
-        if (search < chunkSize) {
-            break;
-        }
-        search -= chunkSize;
     }
 
     // Search 2GB above
@@ -314,13 +310,22 @@ bool x64Detour::fitHookInstsIntoPrologue(
 
 bool x64Detour::allocate_jump_to_callback(const insts_t& originalInsts) {
     // Insert valloc description
-    if (m_detourScheme & detour_scheme_t::VALLOC2) {
+    if (m_detourScheme & detour_scheme_t::VALLOC2 && allocator().supportsBoundedAllocation()) {
         Log::log(std::format("Trying scheme: {}", printDetourScheme(detour_scheme_t::VALLOC2)), ErrorLevel::INFO);
+
+        auto max = AlignDownwards(calc_2gb_above(m_fnAddress), getPageSize());
+        auto min = AlignDownwards(calc_2gb_below(m_fnAddress), getPageSize());
 
         // each block is m_blocksize (8) at the time of writing. Do not write more than this.
         auto region = allocator().allocate(8, 8, m_fnAddress, 0x7ff80000ULL);
         if (!region) {
             Log::log("VirtualAlloc2 failed to find a region near function", ErrorLevel::WARN);
+        } else if (*region < min || *region >= max) {
+            // Workaround for WINE bug, VirtualAlloc2 does not return region in the correct range (always?)
+            // see: https://github.com/stevemk14ebr/PolyHook_2_0/pull/168
+            allocator().free(*region, 8);
+            region.reset();
+            Log::log("VirtualAlloc2 failed allocate within requested range", ErrorLevel::WARN);
             // intentionally try other schemes.
         } else {
         	const auto hookInsts = makex64MinimumJump(m_fnAddress, m_fnCallback, *region);
