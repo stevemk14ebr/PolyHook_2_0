@@ -36,8 +36,7 @@ bool x86Detour::fixCallRoutineReturningSP(Instruction& callInst, const insts_t& 
 
     // AsmTK parses strings for AsmJit, which generates the binary code.
     asmjit::CodeHolder code;
-    asmjit::JitRuntime asmjitRt;
-    code.init(asmjitRt.environment());
+    code.init(asmjit::Environment{asmjit::Arch::kX86});
 
     asmjit::x86::Assembler assembler(&code);
     asmtk::AsmParser parser(&assembler);
@@ -48,16 +47,21 @@ bool x86Detour::fixCallRoutineReturningSP(Instruction& callInst, const insts_t& 
         return false;
     }
 
-    // Generate the binary code via AsmJit
-    uint64_t movAddress = 0;
-    if (const auto error = asmjitRt.add(&movAddress, &code)) {
-        Log::log(std::format("AsmJIT error: {}", asmjit::DebugUtils::errorAsString(error)), ErrorLevel::SEV);
+    if (const auto error = code.flatten()) {
+        Log::log(std::format("AsmJIT flatten error: {}", asmjit::DebugUtils::errorAsString(error)), ErrorLevel::SEV);
+        return false;
+    }
+
+    std::vector<uint8_t> buf(code.codeSize());
+    if (const auto error = code.copyFlattenedData(buf.data(), buf.size())) {
+        Log::log(std::format("AsmJIT copy error: {}", asmjit::DebugUtils::errorAsString(error)), ErrorLevel::SEV);
         return false;
     }
 
     // Replace `call rel32` instruction with `mov reg, imm32`. Both are 5 bytes long.
-
-    callInst = m_disasm.disassemble(movAddress, movAddress, movAddress + callInst.size(), *this)[0];
+    MemAccessor hostAccessor;
+    const uint64_t movAddress = reinterpret_cast<uint64_t>(buf.data());
+    callInst = m_disasm.disassemble(movAddress, movAddress, movAddress + callInst.size(), hostAccessor)[0];
     callInst.setAddress(originalAddress);
 
     return true;
@@ -65,7 +69,7 @@ bool x86Detour::fixCallRoutineReturningSP(Instruction& callInst, const insts_t& 
 
 bool x86Detour::fixCallInlineReturningSP(Instruction& callInst) {
     Log::log(
-        "Fixing special case [call inline returning ESP]:\n" + instsToStr(std::vector{callInst}),
+        "Fixing special case [call inline returning ESP]:\n" + instsToStr(std::vector{callInst}, accessor()),
         ErrorLevel::INFO
     );
 
@@ -74,8 +78,7 @@ bool x86Detour::fixCallInlineReturningSP(Instruction& callInst) {
 
     // AsmTK parses strings for AsmJit, which generates the binary code.
     asmjit::CodeHolder code;
-    asmjit::JitRuntime asmjitRt;
-    code.init(asmjitRt.environment());
+    code.init(asmjit::Environment{asmjit::Arch::kX86});
 
     asmjit::x86::Assembler assembler(&code);
     asmtk::AsmParser parser(&assembler);
@@ -86,16 +89,21 @@ bool x86Detour::fixCallInlineReturningSP(Instruction& callInst) {
         return false;
     }
 
-    // Generate the binary code via AsmJit
-    uint64_t pushAddress = 0;
-    if (const auto error = asmjitRt.add(&pushAddress, &code)) {
-        Log::log(std::format("AsmJIT error: {}", asmjit::DebugUtils::errorAsString(error)), ErrorLevel::SEV);
+    if (const auto error = code.flatten()) {
+        Log::log(std::format("AsmJIT flatten error: {}", asmjit::DebugUtils::errorAsString(error)), ErrorLevel::SEV);
+        return false;
+    }
+
+    std::vector<uint8_t> buf(code.codeSize());
+    if (const auto error = code.copyFlattenedData(buf.data(), buf.size())) {
+        Log::log(std::format("AsmJIT copy error: {}", asmjit::DebugUtils::errorAsString(error)), ErrorLevel::SEV);
         return false;
     }
 
     // Replace `call rel32` instruction with `push imm32`. Both are 5 bytes long.
-
-    callInst = m_disasm.disassemble(pushAddress, pushAddress, pushAddress + callInst.size(), *this)[0];
+    MemAccessor hostAccessor;
+    const uint64_t pushAddress = reinterpret_cast<uint64_t>(buf.data());
+    callInst = m_disasm.disassemble(pushAddress, pushAddress, pushAddress + callInst.size(), hostAccessor)[0];
     callInst.setAddress(originalAddress);
 
     return true;
@@ -127,8 +135,8 @@ bool x86Detour::fixSpecialCases(insts_t& prologue) {
 bool x86Detour::hook() {
     Log::log("m_fnAddress: " + int_to_hex(m_fnAddress) + "\n", ErrorLevel::INFO);
 
-    insts_t insts = m_disasm.disassemble(m_fnAddress, m_fnAddress, m_fnAddress + 100, *this);
-    Log::log("Original function:\n" + instsToStr(insts) + "\n", ErrorLevel::INFO);
+    insts_t insts = m_disasm.disassemble(m_fnAddress, m_fnAddress, m_fnAddress + 100, accessor());
+    Log::log("Original function:\n" + instsToStr(insts, accessor()) + "\n", ErrorLevel::INFO);
 
     if (insts.empty()) {
         Log::log("Disassembler unable to decode any valid instructions", ErrorLevel::SEV);
@@ -164,7 +172,7 @@ bool x86Detour::hook() {
     }
 
     m_originalInsts = prologue;
-    Log::log("Prologue to overwrite:\n" + instsToStr(prologue) + "\n", ErrorLevel::INFO);
+    Log::log("Prologue to overwrite:\n" + instsToStr(prologue, accessor()) + "\n", ErrorLevel::INFO);
 
     // copy all the prologue stuff to trampoline
     insts_t jmpTblOpt;
@@ -172,27 +180,27 @@ bool x86Detour::hook() {
         return false;
     }
 
-    auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, *this);
-    Log::log("Trampoline:\n" + instsToStr(tramp_instructions) + "\n\n", ErrorLevel::INFO);
+    auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, accessor());
+    Log::log("Trampoline:\n" + instsToStr(tramp_instructions, accessor()) + "\n\n", ErrorLevel::INFO);
     if (!jmpTblOpt.empty()) {
-        Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt) + "\n\n", ErrorLevel::INFO);
+        Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n\n", ErrorLevel::INFO);
     }
 
     *m_userTrampVar = m_trampoline;
     m_hookSize = (uint32_t) roundProlSz;
     m_nopProlOffset = (uint16_t) minProlSz;
 
-    MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, *this);
+    MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, accessor());
 
     m_hookInsts = makex86Jmp(m_fnAddress, m_fnCallback);
-    Log::log("Hook instructions:\n" + instsToStr(m_hookInsts) + "\n", ErrorLevel::INFO);
-    ZydisDisassembler::writeEncoding(m_hookInsts, *this);
+    Log::log("Hook instructions:\n" + instsToStr(m_hookInsts, accessor()) + "\n", ErrorLevel::INFO);
+    ZydisDisassembler::writeEncoding(m_hookInsts, accessor());
 
     // Nop the space between jmp and end of prologue
     assert(m_hookSize >= m_nopProlOffset);
     m_nopSize = (uint16_t) (m_hookSize - m_nopProlOffset);
     const auto nops = make_nops(m_fnAddress + m_nopProlOffset, m_nopSize);
-    ZydisDisassembler::writeEncoding(nops, *this);
+    ZydisDisassembler::writeEncoding(nops, accessor());
 
     m_hooked = true;
     return true;
@@ -220,21 +228,35 @@ bool x86Detour::makeTrampoline(insts_t& prologue, insts_t& trampolineOut) {
     insts_t instsNeedingReloc;
     insts_t instsNeedingTranslation;
 
+    uint16_t prevTrampolineSz = 0;
     uint8_t retries = 0;
     do {
         if (retries++ > 4) {
+            if (m_trampoline) {
+                allocator().free(m_trampoline, prevTrampolineSz);
+                m_trampoline = 0;
+                m_trampolineSz = 0;
+            }
             Log::log("Failed to calculate trampoline information", ErrorLevel::SEV);
             return false;
         }
 
         if (m_trampoline) {
-            delete[](unsigned char*) m_trampoline;
+            allocator().free(m_trampoline, prevTrampolineSz);
+            m_trampoline = 0;
             neededEntryCount = (uint8_t) instsNeedingEntry.size();
         }
 
         // prol + jmp back to prol + N * jmpEntries
         m_trampolineSz = (uint16_t) (prolSz + getJmpSize() + getJmpSize() * neededEntryCount);
-        m_trampoline = (uint64_t) new unsigned char[m_trampolineSz];
+        prevTrampolineSz = m_trampolineSz;
+        auto optTramp = allocator().allocate(m_trampolineSz, 1);
+        if (!optTramp) {
+            Log::log("Failed to allocate trampoline memory", ErrorLevel::SEV);
+            m_trampolineSz = 0;
+            return false;
+        }
+        m_trampoline = *optTramp;
 
         const int64_t delta = m_trampoline - prolStart;
 
@@ -242,16 +264,16 @@ bool x86Detour::makeTrampoline(insts_t& prologue, insts_t& trampolineOut) {
     } while (instsNeedingEntry.size() > neededEntryCount);
 
     const int64_t delta = m_trampoline - prolStart;
-    MemoryProtector prot(m_trampoline, m_trampolineSz, ProtFlag::R | ProtFlag::W | ProtFlag::X, *this, false);
+    MemoryProtector prot(m_trampoline, m_trampolineSz, ProtFlag::R | ProtFlag::W | ProtFlag::X, accessor(), false);
 
     // Insert jmp from trampoline -> prologue after overwritten section
     const uint64_t jmpToProlAddr = m_trampoline + prolSz;
     const auto jmpToProl = makex86Jmp(jmpToProlAddr, prologue.front().getAddress() + prolSz);
-    ZydisDisassembler::writeEncoding(jmpToProl, *this);
+    ZydisDisassembler::writeEncoding(jmpToProl, accessor());
 
-    const auto makeJmpFn = [=](uint64_t a, Instruction& inst) mutable {
+    const auto makeJmpFn = [=, this](uint64_t a, Instruction& inst) mutable {
         // move inst to trampoline and point instruction to entry
-        auto oldDest = inst.getDestination();
+        auto oldDest = inst.getDestination(accessor());
         inst.setAddress(inst.getAddress() + delta);
         inst.setDestination(a);
 

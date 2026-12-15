@@ -394,6 +394,63 @@ if(NOT POLYHOOK_BUILD_DLL)
 		${PROJECT_SOURCE_DIR}/MainTests.cpp
 		${PROJECT_SOURCE_DIR}/UnitTests/${POLYHOOK_OS}/TestDisassembler.cpp
 		${PROJECT_SOURCE_DIR}/UnitTests/${POLYHOOK_OS}/TestMemProtector.cpp)
+
+	if(POLYHOOK_FEATURE_DETOURS)
+		if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+			set(_POLYHOOK_UNICORN_DEFAULT ON)
+		else()
+			set(_POLYHOOK_UNICORN_DEFAULT OFF)
+		endif()
+		option(POLYHOOK_BUILD_UNICORN_TESTS "Build cross-arch emulator unit tests using Unicorn Engine" ${_POLYHOOK_UNICORN_DEFAULT})
+		option(POLYHOOK_USE_EXTERNAL_UNICORN "Use an installed/external Unicorn Engine library instead of FetchContent" OFF)
+
+		if(POLYHOOK_BUILD_UNICORN_TESTS)
+			if(POLYHOOK_USE_EXTERNAL_UNICORN)
+				find_path(UNICORN_INCLUDE_DIR NAMES unicorn/unicorn.h REQUIRED)
+				find_library(UNICORN_LIBRARY NAMES unicorn unicorn-static REQUIRED)
+				target_include_directories(${PROJECT_NAME} PRIVATE ${UNICORN_INCLUDE_DIR})
+				target_link_libraries(${PROJECT_NAME} PRIVATE ${UNICORN_LIBRARY})
+				if(DEFINED UNICORN_EXTRA_LIBS)
+					target_link_libraries(${PROJECT_NAME} PRIVATE ${UNICORN_EXTRA_LIBS})
+				endif()
+			else()
+				include(FetchContent)
+				set(_PREV_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
+				set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+				set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+				set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
+				set(UNICORN_LEGACY_STATIC_ARCHIVE OFF CACHE BOOL "" FORCE)
+				set(UNICORN_ARCH "x86" CACHE STRING "" FORCE)
+				if(MSVC)
+					if(POLYHOOK_BUILD_STATIC_RUNTIME)
+						set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+					else()
+						set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+					endif()
+				endif()
+				FetchContent_Declare(
+					unicorn
+					GIT_REPOSITORY https://github.com/unicorn-engine/unicorn.git
+					GIT_TAG 2.1.4
+					GIT_SHALLOW TRUE
+				)
+				FetchContent_MakeAvailable(unicorn)
+				if(DEFINED _PREV_BUILD_SHARED_LIBS)
+					set(BUILD_SHARED_LIBS ${_PREV_BUILD_SHARED_LIBS} CACHE BOOL "" FORCE)
+				endif()
+				target_include_directories(${PROJECT_NAME} PRIVATE ${unicorn_SOURCE_DIR}/include)
+				target_link_libraries(${PROJECT_NAME} PRIVATE unicorn)
+				if(WIN32 AND NOT MSVC)
+					target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 pthread)
+				elseif(UNIX AND NOT APPLE)
+					target_link_libraries(${PROJECT_NAME} PRIVATE pthread)
+				endif()
+			endif()
+
+			target_sources(${PROJECT_NAME} PRIVATE
+				${PROJECT_SOURCE_DIR}/UnitTests/TestDetourUnicorn.cpp)
+		endif()
+	endif()
 endif()
 
 
