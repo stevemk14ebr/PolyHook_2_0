@@ -99,6 +99,10 @@ IMAGE_THUNK_DATA* PLH::IatHook::FindIatThunkInModule(void* moduleBase, const std
                              dllName.c_str()) != 0)
 			continue;
 		
+		// A zero RVA resolves to the module base. Name lookup needs both tables.
+		if (pImports[i].OriginalFirstThunk == 0 || pImports[i].FirstThunk == 0)
+			continue;
+
 		// Original holds the API Names
         auto pOriginalThunk = (PIMAGE_THUNK_DATA)
 			RVA2VA(uintptr_t, moduleBase, pImports[i].OriginalFirstThunk);
@@ -106,11 +110,6 @@ IMAGE_THUNK_DATA* PLH::IatHook::FindIatThunkInModule(void* moduleBase, const std
 		// FirstThunk is overwritten by loader with API addresses, we change this
         auto pThunk = (PIMAGE_THUNK_DATA)
 			RVA2VA(uintptr_t, moduleBase, pImports[i].FirstThunk);
-
-		if (!pOriginalThunk) {
-			Log::log("IAT's without valid original thunk are un-supported", ErrorLevel::SEV);
-			return nullptr;
-		}
 
 		// Table is null terminated, increment both tables
 		for (; pOriginalThunk->u1.Ordinal != NULL; pOriginalThunk++, pThunk++) {
