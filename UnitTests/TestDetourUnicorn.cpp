@@ -1,3 +1,7 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include <Catch.hpp>
 
 #include "polyhook2/Detour/ADetour.hpp"
@@ -225,9 +229,9 @@ public:
         if (anchor.has_value()) {
             const uint64_t range = maxDistance ? maxDistance : 0x7ff80000ULL;
             const uint64_t rawMin = (*anchor > range) ? (*anchor - range) : 0x10000ULL;
-            const uint64_t rawMax = (*anchor < (std::numeric_limits<uint64_t>::max() - range))
+            const uint64_t rawMax = (*anchor < ((std::numeric_limits<uint64_t>::max)() - range))
                 ? (*anchor + range)
-                : std::numeric_limits<uint64_t>::max();
+                : (std::numeric_limits<uint64_t>::max)();
             const uint64_t minBound = alignUp(std::max<uint64_t>(rawMin, 0x10000ULL));
 
             cand = minBound;
