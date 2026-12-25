@@ -9,8 +9,8 @@
 #include "polyhook2/Detour/ADetour.hpp"
 #include "polyhook2/Enums.hpp"
 #include "polyhook2/Instruction.hpp"
-#include "polyhook2/RangeAllocator.hpp"
 #include <asmjit/x86.h>
+#include <vector>
 
 namespace PLH {
 
@@ -49,11 +49,17 @@ public:
     static const char* printDetourScheme(detour_scheme_t scheme);
 
 protected:
+    struct TranslationAlloc {
+        uint64_t address;
+        size_t size;
+    };
+
     detour_scheme_t m_detourScheme = detour_scheme_t::RECOMMENDED; // this is the most stable configuration.
     optional<uint64_t> m_valloc2_region;
-    RangeAllocator m_allocator;
-    asmjit::JitRuntime m_asmjit_rt;
+    std::vector<TranslationAlloc> m_translationAllocations;
     detour_scheme_t m_chosen_scheme = detour_scheme_t::VALLOC2;
+
+    void freeAllocations();
 
     bool makeTrampoline(insts_t& prologue, insts_t& outJmpTable);
 
