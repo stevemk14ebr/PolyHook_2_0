@@ -31,7 +31,7 @@ std::optional<uint64_t> DefaultDetourAllocator::allocate(
             : 0xfffffffffff80000ULL;
 
         const auto max = AlignDownwards(rawAbove, getPageSize());
-        const auto min = AlignDownwards(rawBelow, getPageSize());
+        const auto min = AlignUpwards(rawBelow, getPageSize());
 
         auto region = (uint64_t) m_rangeAllocator.allocate(min, max);
         if (!region) {

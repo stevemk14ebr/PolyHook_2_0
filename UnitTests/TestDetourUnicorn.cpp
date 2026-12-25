@@ -83,7 +83,11 @@ public:
         if (size == 0) {
             return true;
         }
-        return uc_mem_write(m_uc, dest, reinterpret_cast<const void*>(src), static_cast<size_t>(size)) == UC_ERR_OK;
+        const bool ok = uc_mem_write(m_uc, dest, reinterpret_cast<const void*>(src), static_cast<size_t>(size)) == UC_ERR_OK;
+        if (ok) {
+            (void)uc_ctl_flush_tb(m_uc);
+        }
+        return ok;
     }
 
     bool safe_mem_write(uint64_t dest, uint64_t src, uint64_t size, size_t& written) const noexcept override {
@@ -98,6 +102,7 @@ public:
         if (uc_mem_write(m_uc, dest, reinterpret_cast<const void*>(src), avail) != UC_ERR_OK) {
             return false;
         }
+        (void)uc_ctl_flush_tb(m_uc);
         written = avail;
         return true;
     }
@@ -129,7 +134,18 @@ public:
         const uint64_t pageEnd = alignUp(dest + size);
         const uint64_t alignedSize = pageEnd - pageStart;
 
-        const uc_err err = uc_mem_protect(m_uc, pageStart, alignedSize, toUcProt(newProtection));
+        const uint32_t targetProt = toUcProt(newProtection);
+        if (rangeHasExactProt(pageStart, pageEnd, targetProt)) {
+            status = true;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_protectCalls.push_back({dest, size, newProtection});
+            return oldProt;
+        }
+
+        // Flush TBs before uc_mem_protect (which splits/unmaps regions) to avoid
+        // Unicorn 2.1.4 MSVC TB jump-list corruption during tb_invalidate_phys_range.
+        (void)uc_ctl_flush_tb(m_uc);
+        const uc_err err = uc_mem_protect(m_uc, pageStart, alignedSize, targetProt);
         status = (err == UC_ERR_OK);
         if (status) {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -156,6 +172,37 @@ public:
     }
 
 private:
+    bool rangeHasExactProt(uint64_t start, uint64_t end, uint32_t ucProt) const {
+        if (start >= end) {
+            return false;
+        }
+        const auto regions = getSortedRegions(m_uc);
+        uint64_t cursor = start;
+        while (cursor < end) {
+            bool found = false;
+            for (const auto& r : regions) {
+                if (cursor >= r.begin && cursor <= r.end) {
+                    if (r.perms != ucProt) {
+                        return false;
+                    }
+                    const uint64_t next = (r.end == (std::numeric_limits<uint64_t>::max)())
+                        ? end
+                        : std::min<uint64_t>(r.end + 1, end);
+                    if (next <= cursor) {
+                        return false;
+                    }
+                    cursor = next;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     size_t contiguousMappedBytes(uint64_t addr, size_t maxSize, bool requireRead) const noexcept {
         const auto regions = getSortedRegions(m_uc);
         uint64_t cursor = addr;
@@ -286,6 +333,8 @@ public:
         if (it == m_allocs.end()) {
             return;
         }
+        // Flush TBs before unmapping to avoid Unicorn 2.1.4 MSVC TB jump-list corruption.
+        (void)uc_ctl_flush_tb(m_uc);
         uc_mem_unmap(m_uc, it->addr, it->mappedSize);
         m_allocs.erase(it);
         ++m_totalFrees;
@@ -436,8 +485,15 @@ struct X64Harness {
         REQUIRE(uc_hook_add(uc, &hk, UC_HOOK_CODE, reinterpret_cast<void*>(&traceCodeHook), &trace, 1, 0) == UC_ERR_OK);
 
         const uc_err err = uc_emu_start(uc, entry, kStopAddr, 0, 10000);
+        // Flush TBs before uc_hook_del invalidates hooked regions (works around
+        // Unicorn 2.1.4 MSVC atomic_cmpxchg reversal leaving tb->jmp_dest NULL).
+        (void)uc_ctl_flush_tb(uc);
         uc_hook_del(uc, hk);
         REQUIRE(err == UC_ERR_OK);
+
+        uint64_t rip = 0;
+        REQUIRE(uc_reg_read(uc, UC_X86_REG_RIP, &rip) == UC_ERR_OK);
+        REQUIRE(rip == kStopAddr);
 
         RunResult res;
         res.trace = std::move(trace);
@@ -527,8 +583,15 @@ struct X86Harness {
         REQUIRE(uc_hook_add(uc, &hk, UC_HOOK_CODE, reinterpret_cast<void*>(&traceCodeHook), &trace, 1, 0) == UC_ERR_OK);
 
         const uc_err err = uc_emu_start(uc, entry, kStopAddr, 0, 10000);
+        // Flush TBs before uc_hook_del invalidates hooked regions (works around
+        // Unicorn 2.1.4 MSVC atomic_cmpxchg reversal leaving tb->jmp_dest NULL).
+        (void)uc_ctl_flush_tb(uc);
         uc_hook_del(uc, hk);
         REQUIRE(err == UC_ERR_OK);
+
+        uint32_t eip = 0;
+        REQUIRE(uc_reg_read(uc, UC_X86_REG_EIP, &eip) == UC_ERR_OK);
+        REQUIRE(eip == static_cast<uint32_t>(kStopAddr));
 
         RunResult res;
         res.trace = std::move(trace);

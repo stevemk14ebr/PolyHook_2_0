@@ -739,13 +739,19 @@ optional<uint64_t> x64Detour::generateTranslationRoutine(const Instruction& inst
         return {};
     }
 
+    MemoryProtector prot(translation_address, codeSize, ProtFlag::RWX, accessor(), false);
+    if (!prot.isGood()) {
+        allocator().free(translation_address, codeSize);
+        Log::log("Failed to protect translation routine memory", ErrorLevel::SEV);
+        return {};
+    }
+
     if (!accessor().mem_copy(translation_address, reinterpret_cast<uint64_t>(flattened.data()), codeSize)) {
         allocator().free(translation_address, codeSize);
         Log::log("Failed to copy translation routine into target memory", ErrorLevel::SEV);
         return {};
     }
 
-    MemoryProtector prot(translation_address, codeSize, ProtFlag::RWX, accessor(), false);
     m_translationAllocations.push_back({translation_address, codeSize});
 
     Log::log("Translation address: " + int_to_hex(translation_address) + "\n", ErrorLevel::INFO);
