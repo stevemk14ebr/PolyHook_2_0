@@ -447,6 +447,14 @@ if(NOT POLYHOOK_BUILD_DLL)
 				endif()
 			endif()
 
+			if(WIN32)
+				# Catch2 v2 installs AddVectoredExceptionHandler(1, ...), which runs before
+				# Unicorn's lazy code_gen_buffer commit handler registered with First=0 on
+				# Windows (translate-all.c) and falsely reports Unicorn's initial commit fault
+				# as SIGSEGV before Unicorn can commit the page.
+				target_compile_definitions(${PROJECT_NAME} PRIVATE CATCH_CONFIG_NO_WINDOWS_SEH)
+			endif()
+
 			target_sources(${PROJECT_NAME} PRIVATE
 				${PROJECT_SOURCE_DIR}/UnitTests/TestDetourUnicorn.cpp)
 		endif()
