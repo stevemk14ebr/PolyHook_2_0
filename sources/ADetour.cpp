@@ -117,14 +117,6 @@ void Detour::setIsFollowCallOnFnAddress(bool value)
     m_isFollowCallOnFnAddress = value;
 }
 
-void Detour::setHotpatch(bool enabled) {
-    m_preferHotpatch = enabled;
-}
-
-bool Detour::getHotpatch() const {
-    return m_preferHotpatch;
-}
-
 namespace {
 constexpr uint8_t kInt3Opcode = 0xCC;
 constexpr uint64_t kMaxShortJmpForward = static_cast<uint64_t>(std::numeric_limits<int8_t>::max());

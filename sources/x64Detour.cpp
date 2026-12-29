@@ -434,23 +434,11 @@ bool x64Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
-    const bool allowHotpatch = (m_detourScheme & detour_scheme_t::HOTPATCH) != 0;
-    const bool allowDefault = (m_detourScheme & ~detour_scheme_t::HOTPATCH) != 0;
-
-    if (allowHotpatch && (m_preferHotpatch || !allowDefault)) {
-        if (hookHotpatch(insts)) {
-            return true;
-        }
-        if (allowDefault) {
-            Log::log("Hotpatch scheme not applicable, falling back to default detour schemes", ErrorLevel::INFO);
-        }
-    }
-
-    if (allowDefault && hookDefault(insts)) {
+    if ((m_detourScheme & detour_scheme_t::HOTPATCH) != 0 && hookHotpatch(insts)) {
         return true;
     }
 
-    if (allowHotpatch && allowDefault && !m_preferHotpatch && hookHotpatch(insts)) {
+    if ((m_detourScheme & ~detour_scheme_t::HOTPATCH) != 0 && hookDefault(insts)) {
         return true;
     }
 

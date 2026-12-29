@@ -1203,9 +1203,6 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        REQUIRE(detour.getHotpatch() == false);
-        detour.setHotpatch(true);
-        REQUIRE(detour.getHotpatch() == true);
         REQUIRE(detour.hook() == true);
         REQUIRE(tramp != 0);
         REQUIRE(h.alloc->liveAllocCount() == 1); // trampoline only, callback is in rel32 range
@@ -1367,7 +1364,6 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setHotpatch(true);
         REQUIRE(detour.hook() == true);
         REQUIRE(h.alloc->liveAllocCount() >= 2); // trampoline + near callback stub
 
@@ -1423,9 +1419,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
-            PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
-        detour.setHotpatch(true);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
         REQUIRE(detour.hook() == false);
         REQUIRE(h.alloc->liveAllocCount() == 0);
         REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
@@ -1709,7 +1703,6 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         h.attach(detour);
         detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
             PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
-        detour.setHotpatch(true);
         REQUIRE(detour.hook() == true);
         auto hooked = h.run(fnAddr, tramp);
         REQUIRE(hooked.hitCount == 1);
@@ -1740,7 +1733,6 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x86Detour detour(fnAddr, X86Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setHotpatch(true);
         REQUIRE(detour.hook() == true);
         REQUIRE(h.alloc->liveAllocCount() == 1);
 

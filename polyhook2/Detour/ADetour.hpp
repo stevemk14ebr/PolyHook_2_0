@@ -118,13 +118,6 @@ public:
 
     void setIsFollowCallOnFnAddress(bool value);
 
-    /**Prefer the hotpatch scheme (2-byte entry short jump + 5/6-byte jump in adjacent padding)
-     * when applicable, falling back to the normal detour scheme otherwise. Even when false,
-     * hotpatch is tried as a fallback if the normal detour cannot fit.**/
-    void setHotpatch(bool enabled);
-
-    bool getHotpatch() const;
-
     bool setAllocator(std::shared_ptr<IDetourAllocator> alloc) {
         if (m_hooked) {
             return false;
@@ -197,8 +190,6 @@ protected:
     std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts) const;
     bool applyHotpatch(const Instruction& slotJump, uint64_t auxAddr = 0, uint16_t auxSize = 0);
     void releaseHotpatchResources();
-
-    bool m_preferHotpatch = false;
 
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/

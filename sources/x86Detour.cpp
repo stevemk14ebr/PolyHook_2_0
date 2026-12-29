@@ -151,22 +151,11 @@ bool x86Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
-    if (m_preferHotpatch) {
-        if (hookHotpatch(insts)) {
-            return true;
-        }
-        Log::log("Hotpatch scheme not applicable, falling back to default detour scheme", ErrorLevel::INFO);
-    }
-
-    if (hookDefault(insts)) {
+    if (hookHotpatch(insts)) {
         return true;
     }
 
-    if (!m_preferHotpatch && hookHotpatch(insts)) {
-        return true;
-    }
-
-    return false;
+    return hookDefault(insts);
 }
 
 bool x86Detour::hookHotpatch(const insts_t& insts) {
