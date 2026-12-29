@@ -434,7 +434,7 @@ void Detour::buildRelocationList(
     const uint64_t prolStart = prologue.front().getAddress();
 
     for (auto& inst: prologue) {
-        if (!inst.hasDisplacement()) {
+        if (!inst.hasDisplacement() || !inst.isDisplacementRelative()) {
             continue; // Skip instructions that don't have relative displacement
         }
         const auto dispSzBits = (uint8_t) inst.getDispSize() * 8;

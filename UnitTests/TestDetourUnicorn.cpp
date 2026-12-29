@@ -2027,3 +2027,462 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         alloc.free(*holder, 8);
     }
 }
+
+TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]") {
+    auto readBytes = [](uc_engine* uc, uint64_t addr, size_t size) {
+        std::vector<uint8_t> bytes(size);
+        REQUIRE(uc_mem_read(uc, addr, bytes.data(), size) == UC_ERR_OK);
+        return bytes;
+    };
+
+    SECTION("x64Detour resolves 2-level WinAPI indirection (E9 -> FF 25 [rip+disp32] -> impl)") {
+        X64Harness h;
+        const uint64_t stubAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t iatThunkAddr = X64Harness::kCodeBase + 0x200;
+        const uint64_t implAddr = X64Harness::kCodeBase + 0x300;
+        const uint64_t iatSlotAddr = X64Harness::kDataBase + 0x100;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        REQUIRE(uc_mem_write(h.uc, iatSlotAddr, &implAddr, sizeof(implAddr)) == UC_ERR_OK);
+
+        auto stubBytes = assembleAt(asmjit::Arch::kX64, stubAddr, [&](asmjit::x86::Assembler& a) {
+            a.jmp(iatThunkAddr);
+        });
+        auto iatThunkBytes = assembleAt(asmjit::Arch::kX64, iatThunkAddr, [&](asmjit::x86::Assembler& a) {
+            const int32_t disp = static_cast<int32_t>(iatSlotAddr - (iatThunkAddr + 6));
+            a.jmp(asmjit::x86::qword_ptr(asmjit::x86::rip, disp));
+        });
+        auto implBytes = assembleAt(asmjit::Arch::kX64, implAddr, [](asmjit::x86::Assembler& a) {
+            a.sub(asmjit::x86::rsp, 0x28);
+            a.mov(asmjit::x86::rax, 0xBEEF);
+            a.add(asmjit::x86::rsp, 0x28);
+            a.ret();
+        });
+        const std::vector<uint8_t> padding(6, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, stubAddr, stubBytes.data(), stubBytes.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, iatThunkAddr, iatThunkBytes.data(), iatThunkBytes.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, implAddr - 6, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, implAddr, implBytes.data(), implBytes.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(stubAddr).rax == 0xBEEF);
+
+        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::HOTPATCH }) {
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(stubAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(scheme);
+            REQUIRE(detour.hook() == true);
+
+            // Both indirection hops remain untouched; the resolved implementation is hooked.
+            REQUIRE(readBytes(h.uc, stubAddr, stubBytes.size()) == stubBytes);
+            REQUIRE(readBytes(h.uc, iatThunkAddr, iatThunkBytes.size()) == iatThunkBytes);
+
+            auto hooked = h.run(stubAddr, tramp);
+            REQUIRE(hooked.hitCount == 1);
+            REQUIRE(hooked.rax == 0xBEF0);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, implAddr - 6, 6) == padding);
+            REQUIRE(readBytes(h.uc, implAddr, implBytes.size()) == implBytes);
+        }
+    }
+
+    SECTION("x64Detour relocates early call rel32 in prologue across >2GB via jump table") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t calleeAddr = X64Harness::kCodeBase + 0x400;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        auto calleeBytes = assembleAt(asmjit::Arch::kX64, calleeAddr, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x3333);
+            a.ret();
+        });
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [&](asmjit::x86::Assembler& a) {
+            a.sub(asmjit::x86::rsp, 0x28);
+            a.call(calleeAddr);
+            a.add(asmjit::x86::rax, 0x10);
+            a.add(asmjit::x86::rsp, 0x28);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, calleeAddr, calleeBytes.data(), calleeBytes.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(fnAddr).rax == 0x3343);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+        REQUIRE(detour.hook() == true);
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x3344);
+        REQUIRE(hooked.trace.visited(calleeAddr));
+        REQUIRE(hooked.trace.visited(tramp));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+    }
+
+    SECTION("x64Detour external short jcc leaving prologue executes both taken and not-taken paths") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+            auto taken = a.newLabel();
+            a.test(asmjit::x86::rcx, asmjit::x86::rcx); // 3B
+            a.je(taken);                                // 2B (inside overwritten prologue, targets outside)
+            a.mov(asmjit::x86::rax, 0x100);
+            for (int i = 0; i < 8; ++i) {
+                a.nop();
+            }
+            a.ret();
+            a.bind(taken);
+            a.mov(asmjit::x86::rax, 0x200);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        auto runWithRcx = [&](uint64_t rcxVal, uint64_t trampVal) {
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_RCX, &rcxVal) == UC_ERR_OK);
+            return h.run(fnAddr, trampVal);
+        };
+
+        REQUIRE(runWithRcx(1, 0).rax == 0x100);
+        REQUIRE(runWithRcx(0, 0).rax == 0x200);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+        REQUIRE(detour.hook() == true);
+
+        auto notTaken = runWithRcx(1, tramp);
+        REQUIRE(notTaken.hitCount == 1);
+        REQUIRE(notTaken.rax == 0x101);
+
+        auto taken = runWithRcx(0, tramp);
+        REQUIRE(taken.hitCount == 1);
+        REQUIRE(taken.rax == 0x201);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+    }
+
+    SECTION("x86Detour external short jcc leaving prologue executes both taken and not-taken paths") {
+        X86Harness h;
+        const uint64_t fnAddr = X86Harness::kCodeBase + 0x100;
+        h.writeCallbackStub(/*addReturnDelta=*/1);
+
+        auto fnBytes = assembleAt(asmjit::Arch::kX86, fnAddr, [](asmjit::x86::Assembler& a) {
+            auto taken = a.newLabel();
+            a.test(asmjit::x86::ecx, asmjit::x86::ecx); // 2B
+            a.je(taken);                                // 2B (inside overwritten prologue, targets outside)
+            a.mov(asmjit::x86::eax, 0x100);
+            for (int i = 0; i < 8; ++i) {
+                a.nop();
+            }
+            a.ret();
+            a.bind(taken);
+            a.mov(asmjit::x86::eax, 0x200);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        auto runWithEcx = [&](uint32_t ecxVal, uint64_t trampVal) {
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_ECX, &ecxVal) == UC_ERR_OK);
+            return h.run(fnAddr, trampVal);
+        };
+
+        REQUIRE(runWithEcx(1, 0).eax == 0x100);
+        REQUIRE(runWithEcx(0, 0).eax == 0x200);
+
+        uint64_t tramp = 0;
+        PLH::x86Detour detour(fnAddr, X86Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x86Detour::detour_scheme_t::INLINE);
+        REQUIRE(detour.hook() == true);
+
+        auto notTaken = runWithEcx(1, tramp);
+        REQUIRE(notTaken.hitCount == 1);
+        REQUIRE(notTaken.eax == 0x101);
+
+        auto taken = runWithEcx(0, tramp);
+        REQUIRE(taken.hitCount == 1);
+        REQUIRE(taken.eax == 0x201);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+    }
+
+    SECTION("Out-of-initial-prologue back-reference expands prologue on x64 and x86") {
+        // x64: back-ref at offset +20 (well beyond 6-byte VALLOC2 overwrite) targets fnAddr.
+        {
+            X64Harness h;
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+            h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+            auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+                auto loop = a.newLabel();
+                a.bind(loop);
+                a.add(asmjit::x86::rcx, 1);
+                for (int i = 0; i < 16; ++i) {
+                    a.nop();
+                }
+                a.cmp(asmjit::x86::rcx, 4);
+                a.jl(loop);
+                a.mov(asmjit::x86::rax, asmjit::x86::rcx);
+                a.ret();
+            });
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+            uint64_t zero = 0;
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_RCX, &zero) == UC_ERR_OK);
+            REQUIRE(h.run(fnAddr).rax == 4);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+            REQUIRE(detour.hook() == true);
+
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_RCX, &zero) == UC_ERR_OK);
+            auto hooked = h.run(fnAddr, tramp);
+            REQUIRE(hooked.hitCount == 1);
+            REQUIRE(hooked.rax == 5);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        }
+
+        // x86: back-ref at offset +16 (well beyond 5-byte inline overwrite) targets fnAddr.
+        {
+            X86Harness h;
+            const uint64_t fnAddr = X86Harness::kCodeBase + 0x100;
+            h.writeCallbackStub(/*addReturnDelta=*/1);
+
+            auto fnBytes = assembleAt(asmjit::Arch::kX86, fnAddr, [](asmjit::x86::Assembler& a) {
+                auto loop = a.newLabel();
+                a.bind(loop);
+                a.inc(asmjit::x86::ecx);
+                for (int i = 0; i < 12; ++i) {
+                    a.nop();
+                }
+                a.cmp(asmjit::x86::ecx, 4);
+                a.jl(loop);
+                a.mov(asmjit::x86::eax, asmjit::x86::ecx);
+                a.ret();
+            });
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+            uint32_t zero = 0;
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_ECX, &zero) == UC_ERR_OK);
+            REQUIRE(h.run(fnAddr).eax == 4);
+
+            uint64_t tramp = 0;
+            PLH::x86Detour detour(fnAddr, X86Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x86Detour::detour_scheme_t::INLINE);
+            REQUIRE(detour.hook() == true);
+
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_ECX, &zero) == UC_ERR_OK);
+            auto hooked = h.run(fnAddr, tramp);
+            REQUIRE(hooked.hitCount == 1);
+            REQUIRE(hooked.eax == 5);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        }
+    }
+
+    SECTION("Segmented call fs:[0xC0] in prologue is handled cleanly on x64 and x86") {
+        // Legacy WOW64 NtQueueApcThread pattern: mov eax, 0x44; call fs:[0xc0]; ret 0x14
+        const std::vector<uint8_t> fsCall = { 0x64, 0xFF, 0x15, 0xC0, 0x00, 0x00, 0x00 };
+
+        // x64: `64 FF 15 C0 00 00 00` is RIP-relative (`call qword ptr fs:[rip+0xC0]`);
+        // verify it relocates cleanly to a trampoline jump-table holder carrying the original pointer.
+        {
+            X64Harness h;
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+            const std::vector<uint8_t> segFn = {
+                0xB8, 0x44, 0x00, 0x00, 0x00,
+                0x64, 0xFF, 0x15, 0xC0, 0x00, 0x00, 0x00,
+                0xC2, 0x14, 0x00
+            };
+            const uint64_t origSlotAddr = fnAddr + 12 + 0xC0;
+            const uint64_t sentinelTarget = 0x1122334455667788ULL;
+            REQUIRE(uc_mem_write(h.uc, origSlotAddr, &sentinelTarget, sizeof(sentinelTarget)) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, segFn.data(), segFn.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+            REQUIRE(detour.hook() == true);
+            REQUIRE(tramp != 0);
+
+            auto relocated = readBytes(h.uc, tramp + 5, 7);
+            REQUIRE(relocated[0] == 0x64);
+            REQUIRE(relocated[1] == 0xFF);
+            REQUIRE(relocated[2] == 0x15);
+            int32_t disp = 0;
+            std::memcpy(&disp, &relocated[3], sizeof(disp));
+            const uint64_t holderAddr = static_cast<uint64_t>(static_cast<int64_t>(tramp + 12) + disp);
+            uint64_t holderVal = 0;
+            REQUIRE(uc_mem_read(h.uc, holderAddr, &holderVal, sizeof(holderVal)) == UC_ERR_OK);
+            REQUIRE(holderVal == sentinelTarget);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, segFn.size()) == segFn);
+        }
+
+        // x86: `64 FF 15 C0 00 00 00` is an absolute FS-segment indirect call; when it falls inside
+        // the overwritten 5-byte prologue, ZydisDisassembler must preserve it verbatim without relocating.
+        {
+            X86Harness h;
+            const uint64_t fnAddr = X86Harness::kCodeBase + 0x100;
+            const std::vector<uint8_t> segFn = {
+                0x55, // push ebp (1B, forces fs: call into the 5-byte overwritten prologue)
+                0x64, 0xFF, 0x15, 0xC0, 0x00, 0x00, 0x00,
+                0x5D, // pop ebp
+                0xC2, 0x14, 0x00
+            };
+            REQUIRE(uc_mem_write(h.uc, fnAddr, segFn.data(), segFn.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x86Detour detour(fnAddr, X86Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x86Detour::detour_scheme_t::INLINE);
+            REQUIRE(detour.hook() == true);
+            REQUIRE(tramp != 0);
+
+            REQUIRE(readBytes(h.uc, tramp + 1, fsCall.size()) == fsCall);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, segFn.size()) == segFn);
+        }
+    }
+
+    SECTION("Complex x64 prologue combining RIP-relative load, external short jcc, call rel32, and back-ref loop") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t helperAddr = X64Harness::kCodeBase + 0x500;
+        const uint64_t dataAddr = X64Harness::kDataBase + 0x200;
+        const uint64_t baseConst = 0x1000ULL;
+        REQUIRE(uc_mem_write(h.uc, dataAddr, &baseConst, sizeof(baseConst)) == UC_ERR_OK);
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        auto helperBytes = assembleAt(asmjit::Arch::kX64, helperAddr, [](asmjit::x86::Assembler& a) {
+            a.add(asmjit::x86::rax, 0x10);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, helperAddr, helperBytes.data(), helperBytes.size()) == UC_ERR_OK);
+
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [&](asmjit::x86::Assembler& a) {
+            auto loopStart = a.newLabel();
+            auto fastExit = a.newLabel();
+
+            // 1) RIP-relative load (7B, translated across >2GB)
+            a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rip, static_cast<int32_t>(dataAddr - (fnAddr + 7))));
+            // 2) External short jcc leaving expanded prologue
+            a.test(asmjit::x86::rcx, asmjit::x86::rcx);
+            a.jz(fastExit);
+            // 3) Internal back-ref loop calling helper via call rel32 (>2GB jump table)
+            a.bind(loopStart);
+            a.sub(asmjit::x86::rsp, 0x28);
+            a.call(helperAddr);
+            a.add(asmjit::x86::rsp, 0x28);
+            a.dec(asmjit::x86::rcx);
+            a.jnz(loopStart);
+            a.ret();
+
+            a.bind(fastExit);
+            a.add(asmjit::x86::rax, 5);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        auto runWithRcx = [&](uint64_t rcxVal, uint64_t trampVal) {
+            REQUIRE(uc_reg_write(h.uc, UC_X86_REG_RCX, &rcxVal) == UC_ERR_OK);
+            return h.run(fnAddr, trampVal);
+        };
+
+        REQUIRE(runWithRcx(0, 0).rax == 0x1005);
+        REQUIRE(runWithRcx(3, 0).rax == 0x1030);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+        REQUIRE(detour.hook() == true);
+
+        auto fast = runWithRcx(0, tramp);
+        REQUIRE(fast.hitCount == 1);
+        REQUIRE(fast.rax == 0x1006);
+
+        auto looped = runWithRcx(3, tramp);
+        REQUIRE(looped.hitCount == 1);
+        REQUIRE(looped.rax == 0x1031);
+        REQUIRE(looped.trace.visited(helperAddr));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+    }
+
+    SECTION("x64Detour HOTPATCH relocates leading call rel32 when setIsFollowCallOnFnAddress(false)") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 6;
+        const uint64_t calleeAddr = X64Harness::kCodeBase + 0x400;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        auto calleeBytes = assembleAt(asmjit::Arch::kX64, calleeAddr, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x7700);
+            a.ret();
+        });
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [&](asmjit::x86::Assembler& a) {
+            a.call(calleeAddr); // 5B first instruction
+            a.add(asmjit::x86::rax, 0x77);
+            a.ret();
+        });
+        const std::vector<uint8_t> padding(6, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, calleeAddr, calleeBytes.data(), calleeBytes.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(fnAddr).rax == 0x7777);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setIsFollowCallOnFnAddress(false);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        REQUIRE(detour.hook() == true);
+
+        // Only bytes [0..1] of the 5-byte `call rel32` are overwritten.
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0xF9});
+        REQUIRE(readBytes(h.uc, fnAddr + 2, 3) == std::vector<uint8_t>(fnBytes.begin() + 2, fnBytes.begin() + 5));
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x7778);
+        REQUIRE(hooked.trace.visited(calleeAddr));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, slotAddr, 6) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+    }
+}
