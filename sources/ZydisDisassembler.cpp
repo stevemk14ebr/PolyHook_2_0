@@ -95,7 +95,7 @@ PLH::insts_t PLH::ZydisDisassembler::disassemble(
 		insVec.push_back(inst);
 
 		// searches instruction vector and updates references
-		addToBranchMap(insVec, inst);
+		addToBranchMap(insVec, inst, accessor);
 		if (isFuncEnd(inst, start == address)){
 			endHit = true;
         }
