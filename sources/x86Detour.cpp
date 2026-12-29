@@ -26,7 +26,7 @@ uint8_t getJmpSize() {
 
 bool x86Detour::fixCallRoutineReturningSP(Instruction& callInst, const insts_t& routine) {
     Log::log(
-        "Fixing special case [call routine returning ESP]:\n" + instsToStr(std::vector{callInst}),
+        "Fixing special case [call routine returning ESP]:\n" + instsToStr(std::vector{callInst}, accessor()),
         ErrorLevel::INFO
     );
 
