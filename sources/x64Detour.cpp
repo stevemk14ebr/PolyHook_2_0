@@ -5,6 +5,7 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -22,6 +23,16 @@ using std::optional;
 using std::string;
 
 using namespace asmjit;
+
+namespace {
+bool isRel32Reachable(uint64_t from, uint64_t to, uint8_t insSize) {
+    const uint64_t next = from + insSize;
+    if (to >= next) {
+        return (to - next) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    }
+    return (next - to) <= (static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1ULL);
+}
+}
 
 x64Detour::x64Detour(const uint64_t fnAddress, const uint64_t fnCallback, uint64_t* userTrampVar) :
     Detour(fnAddress, fnCallback, userTrampVar, getArchType()) {}
@@ -69,6 +80,7 @@ const char* x64Detour::printDetourScheme(detour_scheme_t scheme)
         case INPLACE: return "INPLACE";
         case CODE_CAVE: return "CODE_CAVE";
         case INPLACE_SHORT: return "INPLACE_SHORT";
+        case MSVC_HOTPATCH: return "MSVC_HOTPATCH";
         case RECOMMENDED: return "RECOMMENDED";
         case ALL: return "ALL";
         default: return "UNKNOWN";
@@ -422,6 +434,110 @@ bool x64Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
+    if ((m_detourScheme & detour_scheme_t::MSVC_HOTPATCH) != 0 && hookHotpatch(insts)) {
+        return true;
+    }
+
+    if ((m_detourScheme & ~detour_scheme_t::MSVC_HOTPATCH) != 0 && hookDefault(insts)) {
+        return true;
+    }
+
+    return false;
+}
+
+bool x64Detour::hookHotpatch(const insts_t& insts) {
+    auto planOpt = planHotpatch(insts);
+    if (!planOpt) {
+        return false;
+    }
+    auto plan = std::move(*planOpt);
+
+    constexpr uint16_t kDestHolderSize = 8;
+    constexpr uint16_t kNearStubSize = 16;
+    constexpr uint64_t kNearAllocRange = 0x7ff80000ULL;
+
+    const bool directReachable = isRel32Reachable(plan.slot5Address, m_fnCallback, kRelJmpSize);
+    if (!directReachable && !allocator().supportsBoundedAllocation()) {
+        Log::log("Hotpatch needs a near allocation for a distant callback, but allocator does not support bounded allocation", ErrorLevel::WARN);
+        return false;
+    }
+
+    uint64_t auxAddr = 0;
+    uint16_t auxSize = 0;
+    bool committed = false;
+    auto rollback = finally([&]() {
+        if (!committed) {
+            if (auxAddr) {
+                allocator().free(auxAddr, auxSize);
+            }
+            releaseHotpatchResources();
+            freeAllocations();
+        }
+    });
+
+    Log::log("Hotpatch prologue:\n" + instsToStr(plan.prologue, accessor()) + "\n", ErrorLevel::INFO);
+
+    insts_t jmpTblOpt;
+    if (!makeTrampoline(plan.prologue, jmpTblOpt)) {
+        return false;
+    }
+
+    auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, accessor());
+    Log::log("Trampoline:\n" + instsToStr(tramp_instructions, accessor()) + "\n\n", ErrorLevel::INFO);
+    if (!jmpTblOpt.empty()) {
+        Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n\n", ErrorLevel::INFO);
+    }
+
+    std::optional<Instruction> slotJump;
+
+    if (directReachable) {
+        slotJump = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x64).front();
+    } else {
+        const bool useSlot6 = plan.slot6Address != 0;
+        const uint64_t slotAddress = useSlot6 ? plan.slot6Address : plan.slot5Address;
+        const uint8_t slotSize = useSlot6 ? kIndirectJmpSize : kRelJmpSize;
+        auxSize = useSlot6 ? kDestHolderSize : kNearStubSize;
+
+        auto auxOpt = allocator().allocate(auxSize, kDestHolderSize, slotAddress, kNearAllocRange);
+        if (!auxOpt) {
+            Log::log("Hotpatch failed to allocate near callback storage", ErrorLevel::SEV);
+            return false;
+        }
+        auxAddr = *auxOpt;
+        if (!isRel32Reachable(slotAddress, auxAddr, slotSize)) {
+            Log::log("Hotpatch near callback allocation out of reach", ErrorLevel::SEV);
+            return false;
+        }
+
+        // Keep RWX on shared allocator pages so adjacent trampolines/stubs stay executable.
+        MemoryProtector auxProt(auxAddr, auxSize, ProtFlag::RWX, accessor(), false);
+        if (!auxProt.isGood()) {
+            return false;
+        }
+
+        if (useSlot6) {
+            const auto minJump = makex64MinimumJump(slotAddress, m_fnCallback, auxAddr);
+            ZydisDisassembler::writeEncoding(minJump[0], accessor());
+            slotJump = minJump[1];
+        } else {
+            const auto stubInsts = makex64MinimumJump(auxAddr, m_fnCallback, auxAddr + kIndirectJmpSize);
+            ZydisDisassembler::writeEncoding(stubInsts, accessor());
+            slotJump = makeRelJmp(slotAddress, auxAddr, Mode::x64).front();
+        }
+    }
+
+    Log::log("Hotpatch slot: " + int_to_hex(slotJump->getAddress()) + "\n", ErrorLevel::INFO);
+    if (!applyHotpatch(*slotJump, auxAddr, auxSize)) {
+        return false;
+    }
+
+    committed = true;
+    m_chosen_scheme = detour_scheme_t::MSVC_HOTPATCH;
+    Log::log(std::format("Chosen detour scheme: {}", printDetourScheme(m_chosen_scheme)), ErrorLevel::INFO);
+    return true;
+}
+
+bool x64Detour::hookDefault(const insts_t& insts) {
     if (!allocate_jump_to_callback(insts)) {
         return false;
     }
@@ -884,15 +1000,15 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
         assert(captureAddress > (uint64_t) m_trampoline && (captureAddress + destHldrSz) < trampoline_end);
 
         // move inst to trampoline and point instruction to entry
-        const bool isIndirectCall = inst.isCalling() && inst.isIndirect();
+        const bool isIndirect = inst.isIndirect();
         const bool isAbsJmp = vector_contains(instsNeedingAbsJmps, inst);
         auto oldDest = isAbsJmp ? inst.getAbsoluteDestination() : inst.getDestination(accessor());
         inst.setAddress(inst.getAddress() + delta);
-        inst.setDestination(isIndirectCall ? captureAddress : a);
+        inst.setDestination(isIndirect ? captureAddress : a);
 
-        // ff 25 indirect call re-written to point at dest-holder.
-        // e8 direct call, or jmps of any kind point to literal jmp instruction
-        return isIndirectCall
+        // Indirect call (ff 15) / jmp (ff 25) point to an 8-byte dest-holder.
+        // Direct call (e8) / jmp / jcc point to a literal jump-table instruction.
+        return isIndirect
                ? makex64DestHolder(oldDest, captureAddress)
                : makex64MinimumJump(a, oldDest, captureAddress);
     };

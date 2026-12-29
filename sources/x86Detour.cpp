@@ -20,6 +20,23 @@ Mode x86Detour::getArchType() const {
     return Mode::x86;
 }
 
+x86Detour::detour_scheme_t x86Detour::getDetourScheme() const {
+    return m_detourScheme;
+}
+
+void x86Detour::setDetourScheme(const detour_scheme_t scheme) {
+    m_detourScheme = scheme;
+}
+
+const char* x86Detour::printDetourScheme(const detour_scheme_t scheme) {
+    switch (scheme) {
+    case INLINE: return "INLINE";
+    case MSVC_HOTPATCH: return "MSVC_HOTPATCH";
+    case RECOMMENDED: return "RECOMMENDED";
+    default: return "UNKNOWN";
+    }
+}
+
 uint8_t getJmpSize() {
     return 5;
 }
@@ -151,6 +168,49 @@ bool x86Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
+    if ((m_detourScheme & detour_scheme_t::MSVC_HOTPATCH) != 0 && hookHotpatch(insts)) {
+        return true;
+    }
+
+    if ((m_detourScheme & detour_scheme_t::INLINE) != 0 && hookDefault(insts)) {
+        return true;
+    }
+
+    return false;
+}
+
+bool x86Detour::hookHotpatch(const insts_t& insts) {
+    auto planOpt = planHotpatch(insts);
+    if (!planOpt) {
+        return false;
+    }
+    auto plan = std::move(*planOpt);
+
+    Log::log("Hotpatch slot: " + int_to_hex(plan.slot5Address) + "\n", ErrorLevel::INFO);
+    Log::log("Hotpatch prologue:\n" + instsToStr(plan.prologue, accessor()) + "\n", ErrorLevel::INFO);
+
+    insts_t jmpTblOpt;
+    if (!makeTrampoline(plan.prologue, jmpTblOpt)) {
+        releaseHotpatchResources();
+        return false;
+    }
+
+    auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, accessor());
+    Log::log("Trampoline:\n" + instsToStr(tramp_instructions, accessor()) + "\n\n", ErrorLevel::INFO);
+    if (!jmpTblOpt.empty()) {
+        Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n\n", ErrorLevel::INFO);
+    }
+
+    const auto slotJump = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x86).front();
+    if (!applyHotpatch(slotJump)) {
+        releaseHotpatchResources();
+        return false;
+    }
+
+    return true;
+}
+
+bool x86Detour::hookDefault(const insts_t& insts) {
     // --------------- END RECURSIVE JMP RESOLUTION ---------------------
 
     uint64_t minProlSz = getJmpSize(); // min size of patches that may split instructions

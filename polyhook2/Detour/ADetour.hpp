@@ -13,6 +13,8 @@
 #include "polyhook2/Misc.hpp"
 #include "polyhook2/RangeAllocator.hpp"
 
+#include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -66,6 +68,7 @@ public:
 private:
     RangeAllocator m_rangeAllocator;
     std::mutex m_mutex;
+    std::atomic<size_t> m_trackedCount{0};
     std::unordered_set<uint64_t> m_rangedAllocs;
     std::unordered_map<uint64_t, size_t> m_alignedAllocs;
 };
@@ -89,10 +92,8 @@ public:
     virtual ~Detour() {
         if (m_hooked) {
             unHook();
-        } else if (m_trampoline) {
-            allocator().free(m_trampoline, m_trampolineSz);
-            m_trampoline = 0;
-            m_trampolineSz = 0;
+        } else {
+            releaseHotpatchResources();
         }
     }
 
@@ -177,6 +178,19 @@ protected:
     bool m_isFollowCallOnFnAddress = true;  // whether follow 'CALL' destination
     std::shared_ptr<IDetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
 
+    static constexpr uint8_t kRelJmpSize = 5;
+    static constexpr uint8_t kIndirectJmpSize = 6;
+
+    struct HotpatchPlan {
+        insts_t prologue;
+        uint64_t slot5Address = 0;
+        uint64_t slot6Address = 0;
+    };
+
+    std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts) const;
+    bool applyHotpatch(const Instruction& slotJump, uint64_t auxAddr = 0, uint16_t auxSize = 0);
+    void releaseHotpatchResources();
+
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/
     static std::optional<insts_t> calcNearestSz(const insts_t& functionInsts, uint64_t minSz, uint64_t& roundedSz);
@@ -256,6 +270,34 @@ protected:
         }
         return jmpTblEntries;
     }
+
+private:
+    static constexpr uint8_t kShortJmpOpcode = 0xEB;
+    static constexpr uint8_t kShortJmpSize = 2;
+
+    struct HotpatchState {
+        uint64_t auxAddress = 0;
+        uint16_t auxSize = 0;
+        uint8_t slotSize = 0;
+        int8_t slotRel8 = 0;
+        std::array<uint8_t, kShortJmpSize> originalEntryBytes{};
+        std::array<uint8_t, kIndirectJmpSize> originalSlotBytes{};
+        std::array<uint8_t, kIndirectJmpSize> hookSlotBytes{};
+
+        bool active() const { return slotSize != 0; }
+
+        uint64_t slotAddress(uint64_t fnAddress) const {
+            return static_cast<uint64_t>(static_cast<int64_t>(fnAddress + kShortJmpSize) + slotRel8);
+        }
+
+        std::array<uint8_t, kShortJmpSize> hookEntryBytes() const {
+            return { kShortJmpOpcode, static_cast<uint8_t>(slotRel8) };
+        }
+    };
+
+    bool writeHotpatch(const HotpatchState& state, bool updateUserTrampVar = false);
+
+    HotpatchState m_hotpatch;
 };
 
 /** Before Hook:                                                After hook:

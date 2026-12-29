@@ -67,10 +67,23 @@ public:
 			mnemonic == "ret" || mnemonic.find("iret") == 0;
 	}
 
-	static bool isPadBytes(const PLH::Instruction& instruction) {
+	enum class PadKind : uint8_t {
+		NopOnly,
+		NopOrInt3,
+	};
+
+	static bool isPadBytes(const PLH::Instruction& instruction, PadKind kind = PadKind::NopOnly) {
 		// supports multi-byte nops
-		return instruction.getMnemonic() == "nop";
+		if (instruction.getMnemonic() == "nop") {
+			return true;
+		}
+		return kind == PadKind::NopOrInt3 && instruction.size() == 1 && instruction.getBytes()[0] == 0xCC;
 	}
+
+	/**Returns true if [address, address+size) consists only of padding matching `kind`.
+	 * When `exact` is false, the final padding instruction may extend past address+size.**/
+	bool isPadBytes(uint64_t address, uint64_t size, const MemAccessor& accessor,
+		PadKind kind = PadKind::NopOnly, bool exact = true) const;
 
 	const branch_map_t& getBranchMap() const {
 		return m_branchMap;

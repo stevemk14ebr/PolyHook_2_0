@@ -24,7 +24,8 @@ public:
         INPLACE = 1 << 1,    // use push-ret for fnCallback in-place storage.
         CODE_CAVE = 1 << 2, //searching for code-cave to keep fnCallback.
         INPLACE_SHORT = 1 << 3, // spoils rax register
-        RECOMMENDED = VALLOC2 | INPLACE | CODE_CAVE,
+        MSVC_HOTPATCH = 1 << 4, // 2-byte entry short jump + 5/6-byte jump in adjacent padding
+        RECOMMENDED = VALLOC2 | INPLACE | CODE_CAVE | MSVC_HOTPATCH,
         // first try to allocate, then fallback to code cave if not supported.
         // will not fallback on failure of allocation
         ALL = RECOMMENDED | INPLACE_SHORT,
@@ -61,6 +62,9 @@ protected:
 
     void freeAllocations();
 
+    bool hookDefault(const insts_t& insts);
+    bool hookHotpatch(const insts_t& insts);
+
     bool makeTrampoline(insts_t& prologue, insts_t& outJmpTable);
 
     // assumes we are looking within a +-2GB window
@@ -74,12 +78,16 @@ protected:
 
     bool allocate_jump_to_callback(const insts_t& originalInsts);
 
-	bool fitHookInstsIntoPrologue(
+    bool fitHookInstsIntoPrologue(
 		const insts_t& originalInsts,
 		const insts_t& hookInsts,
 		detour_scheme_t chosenScheme
 	);
 };
+
+constexpr x64Detour::detour_scheme_t operator|(x64Detour::detour_scheme_t lhs, x64Detour::detour_scheme_t rhs) {
+    return static_cast<x64Detour::detour_scheme_t>(static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
 
 }
 #endif //POLYHOOK_2_X64DETOUR_HPP

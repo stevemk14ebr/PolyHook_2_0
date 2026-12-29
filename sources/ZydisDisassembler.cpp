@@ -107,6 +107,46 @@ PLH::insts_t PLH::ZydisDisassembler::disassemble(
 	return insVec;
 }
 
+bool PLH::ZydisDisassembler::isPadBytes(uint64_t address, uint64_t size, const MemAccessor& accessor,
+	const PadKind kind, const bool exact) const {
+	if (size == 0) {
+		return false;
+	}
+
+	constexpr uint64_t kMaxX86InstSize = 15;
+	const uint64_t readLen = exact ? size : (size + kMaxX86InstSize - 1);
+	uint8_t stackBuf[32];
+	std::vector<uint8_t> heapBuf;
+	uint8_t* data = stackBuf;
+	if (readLen > sizeof(stackBuf)) {
+		heapBuf.resize(readLen);
+		data = heapBuf.data();
+	}
+
+	size_t read = 0;
+	if (!accessor.safe_mem_read(address, (uint64_t)data, readLen, read) || read < size) {
+		return false;
+	}
+
+	ZydisDecodedOperand decoded_operands[ZYDIS_MAX_OPERAND_COUNT];
+	ZydisDecodedInstruction insInfo;
+	uint64_t offset = 0;
+	while (offset < size) {
+		const uint64_t avail = exact ? (size - offset) : (read - offset);
+		if (ZYAN_FAILED(ZydisDecoderDecodeFull(m_decoder, data + offset, (ZyanUSize)avail, &insInfo, decoded_operands))) {
+			return false;
+		}
+		const bool isPad = insInfo.mnemonic == ZYDIS_MNEMONIC_NOP ||
+			(kind == PadKind::NopOrInt3 && insInfo.mnemonic == ZYDIS_MNEMONIC_INT3);
+		if (!isPad || insInfo.length == 0 || (exact && offset + insInfo.length > size)) {
+			return false;
+		}
+		offset += insInfo.length;
+	}
+
+	return exact ? (offset == size) : (offset >= size);
+}
+
 bool PLH::ZydisDisassembler::getOpStr(ZydisDecodedInstruction* pInstruction, const ZydisDecodedOperand* decoded_operands, uint64_t addr, std::string* pOpStrOut) {
 	char buffer[256];
 	if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(m_formatter, pInstruction, decoded_operands, pInstruction->operand_count, buffer, sizeof(buffer), addr, ZYAN_NULL))) {
