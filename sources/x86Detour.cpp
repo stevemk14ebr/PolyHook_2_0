@@ -31,7 +31,7 @@ void x86Detour::setDetourScheme(const detour_scheme_t scheme) {
 const char* x86Detour::printDetourScheme(const detour_scheme_t scheme) {
     switch (scheme) {
     case INLINE: return "INLINE";
-    case HOTPATCH: return "HOTPATCH";
+    case MSVC_HOTPATCH: return "MSVC_HOTPATCH";
     case RECOMMENDED: return "RECOMMENDED";
     default: return "UNKNOWN";
     }
@@ -168,7 +168,7 @@ bool x86Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
-    if ((m_detourScheme & detour_scheme_t::HOTPATCH) != 0 && hookHotpatch(insts)) {
+    if ((m_detourScheme & detour_scheme_t::MSVC_HOTPATCH) != 0 && hookHotpatch(insts)) {
         return true;
     }
 

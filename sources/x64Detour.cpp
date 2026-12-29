@@ -80,7 +80,7 @@ const char* x64Detour::printDetourScheme(detour_scheme_t scheme)
         case INPLACE: return "INPLACE";
         case CODE_CAVE: return "CODE_CAVE";
         case INPLACE_SHORT: return "INPLACE_SHORT";
-        case HOTPATCH: return "HOTPATCH";
+        case MSVC_HOTPATCH: return "MSVC_HOTPATCH";
         case RECOMMENDED: return "RECOMMENDED";
         case ALL: return "ALL";
         default: return "UNKNOWN";
@@ -434,11 +434,11 @@ bool x64Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
-    if ((m_detourScheme & detour_scheme_t::HOTPATCH) != 0 && hookHotpatch(insts)) {
+    if ((m_detourScheme & detour_scheme_t::MSVC_HOTPATCH) != 0 && hookHotpatch(insts)) {
         return true;
     }
 
-    if ((m_detourScheme & ~detour_scheme_t::HOTPATCH) != 0 && hookDefault(insts)) {
+    if ((m_detourScheme & ~detour_scheme_t::MSVC_HOTPATCH) != 0 && hookDefault(insts)) {
         return true;
     }
 
@@ -532,7 +532,7 @@ bool x64Detour::hookHotpatch(const insts_t& insts) {
     }
 
     committed = true;
-    m_chosen_scheme = detour_scheme_t::HOTPATCH;
+    m_chosen_scheme = detour_scheme_t::MSVC_HOTPATCH;
     Log::log(std::format("Chosen detour scheme: {}", printDetourScheme(m_chosen_scheme)), ErrorLevel::INFO);
     return true;
 }

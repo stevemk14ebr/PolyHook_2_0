@@ -16,8 +16,8 @@ class x86Detour : public Detour {
 public:
     enum detour_scheme_t : uint8_t {
         INLINE = 1 << 0,   // standard 5-byte relative jmp at function entry
-        HOTPATCH = 1 << 1, // 2-byte entry short jump + 5-byte jump in adjacent padding
-        RECOMMENDED = INLINE | HOTPATCH,
+        MSVC_HOTPATCH = 1 << 1, // 2-byte entry short jump + 5-byte jump in adjacent padding
+        RECOMMENDED = INLINE | MSVC_HOTPATCH,
         ALL = RECOMMENDED,
     };
 

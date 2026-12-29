@@ -1276,7 +1276,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true); // normal scheme too small, hotpatch fallback succeeds
 
         auto entryBytes = readBytes(h.uc, fnAddr, 2);
@@ -1317,7 +1317,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true);
         REQUIRE(h.alloc->liveAllocCount() == 2); // trampoline + 8-byte holder
 
@@ -1432,7 +1432,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == false);
         REQUIRE(h.alloc->liveAllocCount() == 0);
         REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
@@ -1464,7 +1464,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true);
 
         // Only the first 2 bytes of the 4-byte `sub rsp, 0x28` are overwritten.
@@ -1507,7 +1507,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true);
 
         REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0xF9});
@@ -1562,7 +1562,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
             REQUIRE(detour.hook() == false);
             REQUIRE(h.alloc->liveAllocCount() == 0);
             REQUIRE(readBytes(h.uc, fnAddr - 5, 5) == padding);
@@ -1582,7 +1582,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
             REQUIRE(detour.hook() == true);
             REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0x00});
             REQUIRE(readBytes(h.uc, fnAddr + 2, 1)[0] == 0xE9);
@@ -1679,7 +1679,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true);
 
         REQUIRE(uc_reg_write(h.uc, UC_X86_REG_RCX, &rcxInit) == UC_ERR_OK);
@@ -1720,7 +1720,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
             uint64_t tramp = 0;
             PLH::x64Detour detour(thunkAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
             REQUIRE(detour.hook() == true);
 
             // Thunk is untouched; resolved target is hotpatched.
@@ -1763,24 +1763,24 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
         h.alloc->setSupportsBounded(false);
 
-        // HOTPATCH-only rejects before allocating a trampoline.
+        // MSVC_HOTPATCH-only rejects before allocating a trampoline.
         {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
             REQUIRE(detour.hook() == false);
             REQUIRE(h.alloc->totalAllocCount() == 0);
             REQUIRE(readBytes(h.uc, slotAddr, 6) == padding);
             REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
         }
 
-        // HOTPATCH | INPLACE falls back cleanly to INPLACE.
+        // MSVC_HOTPATCH | INPLACE falls back cleanly to INPLACE.
         {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH | PLH::x64Detour::detour_scheme_t::INPLACE);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH | PLH::x64Detour::detour_scheme_t::INPLACE);
             REQUIRE(detour.hook() == true);
 
             auto hooked = h.run(fnAddr, tramp);
@@ -1793,7 +1793,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         }
     }
 
-    SECTION("x64Detour HOTPATCH rejects unsafe entries and respects scheme bitmask") {
+    SECTION("x64Detour MSVC_HOTPATCH rejects unsafe entries and respects scheme bitmask") {
         X64Harness h;
         h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
 
@@ -1814,7 +1814,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
             REQUIRE(detour.hook() == false);
             REQUIRE(readBytes(h.uc, fnAddr - 5, 5) == padding);
             REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
@@ -1844,12 +1844,12 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
-            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
             REQUIRE(detour.hook() == false);
             REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
         }
 
-        // Disabling HOTPATCH bit prevents hotpatch fallback on tiny functions.
+        // Disabling MSVC_HOTPATCH bit prevents hotpatch fallback on tiny functions.
         {
             const uint64_t fnAddr = X64Harness::kCodeBase + 0x300;
             const std::vector<uint8_t> fnBytes = {0xF3, 0xC3};
@@ -1882,7 +1882,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true);
         auto hooked = h.run(fnAddr, tramp);
         REQUIRE(hooked.hitCount == 1);
@@ -1977,7 +1977,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         REQUIRE(readBytes(h.uc, fnAddr + 2, padding.size()) == padding);
         REQUIRE(h.run(fnAddr).hitCount == 0);
 
-        // Disabling HOTPATCH bit on x86Detour prevents hotpatch fallback on tiny functions.
+        // Disabling MSVC_HOTPATCH bit on x86Detour prevents hotpatch fallback on tiny functions.
         PLH::x86Detour inlineOnly(fnAddr, X86Harness::kCallbackAddr, &tramp);
         h.attach(inlineOnly);
         inlineOnly.setDetourScheme(PLH::x86Detour::detour_scheme_t::INLINE);
@@ -1985,7 +1985,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         REQUIRE(inlineOnly.hook() == false);
         REQUIRE(readBytes(h.uc, fnAddr, 2) == fnBytes);
 
-        // HOTPATCH-only on x86Detour rejects non-hotpatchable 1-byte `push ebp` entry.
+        // MSVC_HOTPATCH-only on x86Detour rejects non-hotpatchable 1-byte `push ebp` entry.
         const uint64_t normalFn = X86Harness::kCodeBase + 0x400;
         auto normalBytes = assembleAt(asmjit::Arch::kX86, normalFn, [](asmjit::x86::Assembler& a) {
             a.push(asmjit::x86::ebp);
@@ -1999,7 +1999,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
 
         PLH::x86Detour hotpatchOnly(normalFn, X86Harness::kCallbackAddr, &tramp);
         h.attach(hotpatchOnly);
-        hotpatchOnly.setDetourScheme(PLH::x86Detour::detour_scheme_t::HOTPATCH);
+        hotpatchOnly.setDetourScheme(PLH::x86Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(hotpatchOnly.hook() == false);
         REQUIRE(readBytes(h.uc, normalFn, normalBytes.size()) == normalBytes);
     }
@@ -2066,7 +2066,7 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
 
         REQUIRE(h.run(stubAddr).rax == 0xBEEF);
 
-        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::HOTPATCH }) {
+        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH }) {
             uint64_t tramp = 0;
             PLH::x64Detour detour(stubAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
@@ -2441,7 +2441,7 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
         REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
     }
 
-    SECTION("x64Detour HOTPATCH relocates leading call rel32 when setIsFollowCallOnFnAddress(false)") {
+    SECTION("x64Detour MSVC_HOTPATCH relocates leading call rel32 when setIsFollowCallOnFnAddress(false)") {
         X64Harness h;
         const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
         const uint64_t slotAddr = fnAddr - 6;
@@ -2468,7 +2468,7 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
         detour.setIsFollowCallOnFnAddress(false);
-        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detour.hook() == true);
 
         // Only bytes [0..1] of the 5-byte `call rel32` are overwritten.
@@ -2517,7 +2517,7 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
         REQUIRE(runWithRcx(1, 0).rax == 0x100);
         REQUIRE(runWithRcx(0, 0).rax == 0x200);
 
-        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::HOTPATCH }) {
+        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH }) {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
@@ -2788,13 +2788,13 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
         REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
     }
 
-    SECTION("Backward loop targeting mid-prologue (fnAddr + 3) works under VALLOC2 and HOTPATCH") {
+    SECTION("Backward loop targeting mid-prologue (fnAddr + 3) works under VALLOC2 and MSVC_HOTPATCH") {
         X64Harness h;
         const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
         const uint64_t slotAddr = fnAddr - 6;
         h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
 
-        // `xor rax, rax` (3B) at fnAddr; loop targets fnAddr + 3 (mid-prologue for VALLOC2, past entry for HOTPATCH).
+        // `xor rax, rax` (3B) at fnAddr; loop targets fnAddr + 3 (mid-prologue for VALLOC2, past entry for MSVC_HOTPATCH).
         auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
             auto loop = a.newLabel();
             a.xor_(asmjit::x86::rax, asmjit::x86::rax); // 3B
@@ -2810,7 +2810,7 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
 
         REQUIRE(h.run(fnAddr).rax == 5);
 
-        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::HOTPATCH }) {
+        for (auto scheme : { PLH::x64Detour::detour_scheme_t::VALLOC2, PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH }) {
             uint64_t tramp = 0;
             PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
             h.attach(detour);
@@ -2856,11 +2856,11 @@ TEST_CASE("Unicorn emulated detour prologue edge cases", "[Unicorn][EdgeCases]")
         const auto slotABytes = readBytes(h.uc, fnA + 2, 5);
         REQUIRE(slotABytes[0] == 0xE9);
 
-        // Now hook fnB with HOTPATCH-only: [fnB-5, fnB) overlaps fnA's live E9 slot, so HOTPATCH must reject!
+        // Now hook fnB with MSVC_HOTPATCH-only: [fnB-5, fnB) overlaps fnA's live E9 slot, so MSVC_HOTPATCH must reject!
         uint64_t trampB = 0;
         PLH::x64Detour detourBHotpatchOnly(fnB, X64Harness::kCallbackAddr, &trampB);
         h.attach(detourBHotpatchOnly);
-        detourBHotpatchOnly.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        detourBHotpatchOnly.setDetourScheme(PLH::x64Detour::detour_scheme_t::MSVC_HOTPATCH);
         REQUIRE(detourBHotpatchOnly.hook() == false);
         REQUIRE(readBytes(h.uc, fnA + 2, 5) == slotABytes); // fnA's slot untouched!
 

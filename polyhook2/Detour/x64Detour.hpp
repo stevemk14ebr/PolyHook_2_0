@@ -24,8 +24,8 @@ public:
         INPLACE = 1 << 1,    // use push-ret for fnCallback in-place storage.
         CODE_CAVE = 1 << 2, //searching for code-cave to keep fnCallback.
         INPLACE_SHORT = 1 << 3, // spoils rax register
-        HOTPATCH = 1 << 4, // 2-byte entry short jump + 5/6-byte jump in adjacent padding
-        RECOMMENDED = VALLOC2 | INPLACE | CODE_CAVE | HOTPATCH,
+        MSVC_HOTPATCH = 1 << 4, // 2-byte entry short jump + 5/6-byte jump in adjacent padding
+        RECOMMENDED = VALLOC2 | INPLACE | CODE_CAVE | MSVC_HOTPATCH,
         // first try to allocate, then fallback to code cave if not supported.
         // will not fallback on failure of allocation
         ALL = RECOMMENDED | INPLACE_SHORT,
