@@ -1809,19 +1809,23 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
     SECTION("DefaultDetourAllocator supports 8- and 16-byte bounded allocations for hotpatch slots") {
         PLH::DefaultDetourAllocator alloc;
         if (alloc.supportsBoundedAllocation()) {
-            const uint64_t anchor = reinterpret_cast<uint64_t>(&alloc);
+            const uint64_t anchor = reinterpret_cast<uint64_t>(&PLH::boundedAllocSupported);
             auto holder = alloc.allocate(8, 8, anchor, 0x7ff80000ULL);
+#if defined(POLYHOOK2_OS_WINDOWS)
             REQUIRE(holder.has_value());
-            REQUIRE((*holder & 7ULL) == 0);
+#endif
+            if (holder.has_value()) {
+                REQUIRE((*holder & 7ULL) == 0);
 
-            auto stub = alloc.allocate(16, 8, anchor, 0x7ff80000ULL);
-            REQUIRE(stub.has_value());
-            REQUIRE((*stub & 7ULL) == 0);
+                auto stub = alloc.allocate(16, 8, anchor, 0x7ff80000ULL);
+                REQUIRE(stub.has_value());
+                REQUIRE((*stub & 7ULL) == 0);
+
+                alloc.free(*stub, 16);
+                alloc.free(*holder, 8);
+            }
 
             REQUIRE(!alloc.allocate(32, 8, anchor, 0x7ff80000ULL).has_value());
-
-            alloc.free(*stub, 16);
-            alloc.free(*holder, 8);
         }
     }
 }

@@ -258,7 +258,7 @@ bool Detour::applyHotpatch(const uint64_t slotAddress, const insts_t& slotHookIn
     Log::log("Hotpatch slot instructions:\n" + instsToStr(slotHookInsts, accessor()) + "\n", ErrorLevel::INFO);
     Log::log("Hotpatch entry instructions:\n" + instsToStr(entryHookInsts, accessor()) + "\n", ErrorLevel::INFO);
 
-    if (!armHotpatch(state, true)) {
+    if (!writeHotpatch(state, true)) {
         return false;
     }
 
@@ -267,7 +267,7 @@ bool Detour::applyHotpatch(const uint64_t slotAddress, const insts_t& slotHookIn
     return true;
 }
 
-bool Detour::armHotpatch(const HotpatchState& state, const bool updateUserTrampVar) {
+bool Detour::writeHotpatch(const HotpatchState& state, const bool updateUserTrampVar) {
     const uint64_t slotAddr = state.slotAddress(m_fnAddress);
     const auto hookEntry = state.hookEntryBytes();
 
@@ -534,7 +534,7 @@ bool Detour::unHook() {
 
 bool Detour::reHook() {
     if (m_hotpatch.active()) {
-        return armHotpatch(m_hotpatch);
+        return writeHotpatch(m_hotpatch);
     }
 
     MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, accessor());
