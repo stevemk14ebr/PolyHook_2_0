@@ -218,6 +218,7 @@ protected:
 
     std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts);
     bool applyHotpatch(uint64_t slotAddress, const insts_t& slotHookInsts, uint64_t auxAddr = 0, uint16_t auxSize = 0);
+    bool armHotpatch(const HotpatchState& state, bool updateUserTrampVar = false);
     void releaseHotpatchResources();
 
     bool m_preferHotpatch = false;

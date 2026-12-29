@@ -258,27 +258,36 @@ bool Detour::applyHotpatch(const uint64_t slotAddress, const insts_t& slotHookIn
     Log::log("Hotpatch slot instructions:\n" + instsToStr(slotHookInsts, accessor()) + "\n", ErrorLevel::INFO);
     Log::log("Hotpatch entry instructions:\n" + instsToStr(entryHookInsts, accessor()) + "\n", ErrorLevel::INFO);
 
+    if (!armHotpatch(state, true)) {
+        return false;
+    }
+
+    m_hotpatch = state;
+    m_hooked = true;
+    return true;
+}
+
+bool Detour::armHotpatch(const HotpatchState& state, const bool updateUserTrampVar) {
+    const uint64_t slotAddr = state.slotAddress(m_fnAddress);
+    const auto hookEntry = state.hookEntryBytes();
+
     // Write the slot jump first while the entry is intact, then arm the short jump.
-    MemoryProtector slotProt(slotAddress, slotSize, ProtFlag::RWX, accessor());
+    MemoryProtector slotProt(slotAddr, state.slotSize, ProtFlag::RWX, accessor());
     if (!slotProt.isGood()) {
         return false;
     }
-    accessor().mem_copy(slotAddress, (uint64_t)state.hookSlotBytes.data(), slotSize);
+    accessor().mem_copy(slotAddr, (uint64_t)state.hookSlotBytes.data(), state.slotSize);
 
-    {
-        MemoryProtector entryProt(m_fnAddress, kShortJmpSize, ProtFlag::RWX, accessor());
-        if (!entryProt.isGood()) {
-            accessor().mem_copy(slotAddress, (uint64_t)state.originalSlotBytes.data(), slotSize);
-            return false;
-        }
-
-        m_hotpatch = state;
-        const auto hookEntry = m_hotpatch.hookEntryBytes();
-        *m_userTrampVar = m_trampoline;
-        accessor().mem_copy(m_fnAddress, (uint64_t)hookEntry.data(), hookEntry.size());
+    MemoryProtector entryProt(m_fnAddress, kShortJmpSize, ProtFlag::RWX, accessor());
+    if (!entryProt.isGood()) {
+        accessor().mem_copy(slotAddr, (uint64_t)state.originalSlotBytes.data(), state.slotSize);
+        return false;
     }
 
-    m_hooked = true;
+    if (updateUserTrampVar) {
+        *m_userTrampVar = m_trampoline;
+    }
+    accessor().mem_copy(m_fnAddress, (uint64_t)hookEntry.data(), hookEntry.size());
     return true;
 }
 
@@ -525,24 +534,7 @@ bool Detour::unHook() {
 
 bool Detour::reHook() {
     if (m_hotpatch.active()) {
-        const uint64_t slotAddr = m_hotpatch.slotAddress(m_fnAddress);
-        const auto hookEntry = m_hotpatch.hookEntryBytes();
-
-        MemoryProtector slotProt(slotAddr, m_hotpatch.slotSize, ProtFlag::RWX, accessor());
-        if (!slotProt.isGood()) {
-            return false;
-        }
-        accessor().mem_copy(slotAddr, (uint64_t)m_hotpatch.hookSlotBytes.data(), m_hotpatch.slotSize);
-
-        {
-            MemoryProtector entryProt(m_fnAddress, kShortJmpSize, ProtFlag::RWX, accessor());
-            if (!entryProt.isGood()) {
-                accessor().mem_copy(slotAddr, (uint64_t)m_hotpatch.originalSlotBytes.data(), m_hotpatch.slotSize);
-                return false;
-            }
-            accessor().mem_copy(m_fnAddress, (uint64_t)hookEntry.data(), hookEntry.size());
-        }
-        return true;
+        return armHotpatch(m_hotpatch);
     }
 
     MemoryProtector prot(m_fnAddress, m_hookSize, ProtFlag::RWX, accessor());
