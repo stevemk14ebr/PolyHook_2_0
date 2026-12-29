@@ -118,11 +118,9 @@ public:
 
     void setIsFollowCallOnFnAddress(bool value);
 
-    /**Prefer the hotpatch hooking scheme when the target function can be hotpatched. Hotpatch uses a
-     * 2-byte short jump at the function entry and a 5- or 6-byte jump in adjacent padding (Microsoft's
-     * /hotpatch + /FUNCTIONPADMIN layout, or alignment padding around tiny functions). If the function
-     * cannot be hotpatched the normal detour scheme is used as a fallback. Even when disabled, hotpatch
-     * is attempted as a fallback when the normal scheme fails, allowing tiny functions to be hooked.**/
+    /**Prefer the hotpatch scheme (2-byte entry short jump + 5/6-byte jump in adjacent padding)
+     * when applicable, falling back to the normal detour scheme otherwise. Even when false,
+     * hotpatch is tried as a fallback if the normal detour cannot fit.**/
     void setHotpatch(bool enabled);
 
     bool getHotpatch() const;
@@ -187,37 +185,43 @@ protected:
     bool m_isFollowCallOnFnAddress = true;  // whether follow 'CALL' destination
     std::shared_ptr<IDetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
 
+    static constexpr uint8_t kShortJmpOpcode = 0xEB;
+    static constexpr uint8_t kShortJmpSize = 2;
+    static constexpr uint8_t kRelJmpSize = 5;
+    static constexpr uint8_t kIndirectJmpSize = 6;
+
     struct HotpatchPlan {
-        insts_t prologue;                // instructions relocated into the trampoline (may be expanded)
-        uint64_t slot5Address = 0;       // 5-byte padding slot (for E9 rel32)
-        uint64_t slot6Address = 0;       // 6-byte padding slot (for x64 /FUNCTIONPADMIN FF 25 rel32), 0 if unavailable
+        insts_t prologue;
+        uint64_t slot5Address = 0;
+        uint64_t slot6Address = 0;
     };
 
     struct HotpatchState {
-        uint64_t slotAddress = 0;
-        uint8_t slotSize = 0;            // 5 (E9 rel32) or 6 (FF 25 rel32)
-        uint64_t auxAddress = 0;         // optional 8-byte dest holder or 16-byte near stub
+        uint64_t auxAddress = 0;
         uint16_t auxSize = 0;
-        std::array<uint8_t, 2> originalEntryBytes{};
-        std::array<uint8_t, 2> hookEntryBytes{};
-        std::array<uint8_t, 6> originalSlotBytes{};
-        std::array<uint8_t, 6> hookSlotBytes{};
+        uint8_t slotSize = 0;
+        int8_t slotRel8 = 0;
+        std::array<uint8_t, kShortJmpSize> originalEntryBytes{};
+        std::array<uint8_t, kIndirectJmpSize> originalSlotBytes{};
+        std::array<uint8_t, kIndirectJmpSize> hookSlotBytes{};
+
+        bool active() const { return slotSize != 0; }
+
+        uint64_t slotAddress(uint64_t fnAddress) const {
+            return static_cast<uint64_t>(static_cast<int64_t>(fnAddress + kShortJmpSize) + slotRel8);
+        }
+
+        std::array<uint8_t, kShortJmpSize> hookEntryBytes() const {
+            return { kShortJmpOpcode, static_cast<uint8_t>(slotRel8) };
+        }
     };
 
-    /**Builds a hotpatch plan for the given function if the entry can be patched with a 2-byte
-     * short jump and a 5- or 6-byte jump slot exists either in the padding before the function
-     * (Microsoft /hotpatch + /FUNCTIONPADMIN layout) or in the padding after a tiny terminating function.**/
     std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts);
-
-    /**Applies the two-phase hotpatch write (5- or 6-byte slot jump first, then 2-byte entry jump)
-     * and commits hook state only on success.**/
     bool applyHotpatch(uint64_t slotAddress, const insts_t& slotHookInsts, uint64_t auxAddr = 0, uint16_t auxSize = 0);
-
-    /**Frees the trampoline and hotpatch stub allocations and clears hotpatch state.**/
     void releaseHotpatchResources();
 
     bool m_preferHotpatch = false;
-    std::optional<HotpatchState> m_hotpatch;
+    HotpatchState m_hotpatch;
 
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/

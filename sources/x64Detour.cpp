@@ -464,7 +464,11 @@ bool x64Detour::hookHotpatch(const insts_t& insts) {
     }
     auto plan = std::move(*planOpt);
 
-    const bool directReachable = isRel32Reachable(plan.slot5Address, m_fnCallback, 5);
+    constexpr uint16_t kDestHolderSize = 8;
+    constexpr uint16_t kNearStubSize = 16;
+    constexpr uint64_t kNearAllocRange = 0x7ff80000ULL;
+
+    const bool directReachable = isRel32Reachable(plan.slot5Address, m_fnCallback, kRelJmpSize);
     if (!directReachable && !allocator().supportsBoundedAllocation()) {
         Log::log("Hotpatch needs a near allocation for a distant callback, but allocator does not support bounded allocation", ErrorLevel::WARN);
         return false;
@@ -502,14 +506,12 @@ bool x64Detour::hookHotpatch(const insts_t& insts) {
     if (directReachable) {
         slotHookInsts = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x64);
     } else {
-        // Prefer the 6-byte /FUNCTIONPADMIN slot (`FF 25 rel32` + 8-byte holder) when available;
-        // otherwise use the 5-byte slot (`E9 rel32` + 16-byte near stub).
         const bool useSlot6 = plan.slot6Address != 0;
         slotAddress = useSlot6 ? plan.slot6Address : plan.slot5Address;
-        const uint8_t slotSize = useSlot6 ? 6 : 5;
-        auxSize = useSlot6 ? 8 : 16;
+        const uint8_t slotSize = useSlot6 ? kIndirectJmpSize : kRelJmpSize;
+        auxSize = useSlot6 ? kDestHolderSize : kNearStubSize;
 
-        auto auxOpt = allocator().allocate(auxSize, 8, slotAddress, 0x7ff80000ULL);
+        auto auxOpt = allocator().allocate(auxSize, kDestHolderSize, slotAddress, kNearAllocRange);
         if (!auxOpt) {
             Log::log("Hotpatch failed to allocate near callback storage", ErrorLevel::SEV);
             return false;
@@ -528,10 +530,10 @@ bool x64Detour::hookHotpatch(const insts_t& insts) {
 
         if (useSlot6) {
             const auto minJump = makex64MinimumJump(slotAddress, m_fnCallback, auxAddr);
-            ZydisDisassembler::writeEncoding(minJump[0], accessor()); // 8-byte dest holder
-            slotHookInsts = { minJump[1] };                           // 6-byte FF 25 rel32
+            ZydisDisassembler::writeEncoding(minJump[0], accessor());
+            slotHookInsts = { minJump[1] };
         } else {
-            const auto stubInsts = makex64MinimumJump(auxAddr, m_fnCallback, auxAddr + 6);
+            const auto stubInsts = makex64MinimumJump(auxAddr, m_fnCallback, auxAddr + kIndirectJmpSize);
             ZydisDisassembler::writeEncoding(stubInsts, accessor());
             slotHookInsts = makeRelJmp(slotAddress, auxAddr, Mode::x64);
         }

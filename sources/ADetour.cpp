@@ -125,6 +125,15 @@ bool Detour::getHotpatch() const {
     return m_preferHotpatch;
 }
 
+namespace {
+constexpr uint8_t kInt3Opcode = 0xCC;
+constexpr uint64_t kMaxShortJmpForward = static_cast<uint64_t>(std::numeric_limits<int8_t>::max());
+
+bool isInt3(const Instruction& inst) {
+    return inst.size() == 1 && inst.getBytes()[0] == kInt3Opcode;
+}
+}
+
 std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& functionInsts) {
     if (functionInsts.empty()) {
         return std::nullopt;
@@ -132,31 +141,28 @@ std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& function
 
     const auto& firstInst = functionInsts.front();
     const uint64_t fnAddress = firstInst.getAddress();
-    const auto isInt3 = [](const Instruction& inst) {
-        return inst.size() == 1 && inst.getBytes()[0] == 0xCC;
-    };
-
+    const uint64_t shortJmpEnd = fnAddress + kShortJmpSize;
     if (isInt3(firstInst)) {
         return std::nullopt;
     }
 
-    // Microsoft /hotpatch guarantees the first instruction is at least 2 bytes (x86: mov edi, edi;
-    // x64: any >=2-byte instruction such as `sub rsp, 28h`, `mov [rsp+8], rbx`, `66 90`), so the
-    // 2-byte short jump stays inside a single instruction and never splits an adjacent instruction.
-    // The one safe 1-byte entry case is a terminating instruction (`ret`) followed immediately by padding.
+    // Require the entry short jump to stay within a single instruction, or a 1-byte terminator (`ret`)
+    // followed immediately by padding.
     const bool singleByteTerminator = firstInst.size() == 1 && ZydisDisassembler::isFuncEnd(firstInst);
-    if (firstInst.size() < 2 && !singleByteTerminator) {
+    if (firstInst.size() < kShortJmpSize && !singleByteTerminator) {
         return std::nullopt;
     }
 
     insts_t prologue;
     if (singleByteTerminator) {
-        if (!m_disasm.isPadding(fnAddress + 1, 1, accessor(), false)) {
+        const uint64_t padAfterRet = fnAddress + firstInst.size();
+        const uint64_t neededPad = kShortJmpSize - firstInst.size();
+        if (!m_disasm.isPadding(padAfterRet, neededPad, accessor(), false)) {
             return std::nullopt;
         }
         prologue.push_back(firstInst);
     } else {
-        uint64_t minProlSz = 2;
+        uint64_t minProlSz = kShortJmpSize;
         uint64_t roundProlSz = minProlSz;
         auto prologueOpt = calcNearestSz(functionInsts, minProlSz, roundProlSz);
         if (!prologueOpt) {
@@ -168,123 +174,108 @@ std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& function
         }
     }
 
-    uint64_t slot5Address = 0;
-    uint64_t slot6Address = 0;
+    HotpatchPlan plan{ std::move(prologue), 0, 0 };
 
-    // Microsoft /hotpatch + /FUNCTIONPADMIN layout: 6 bytes (x64) or 5 bytes (x86) of padding before entry.
-    if (fnAddress >= 6 && m_disasm.isPadding(fnAddress - 6, 6, accessor())) {
-        slot6Address = fnAddress - 6;
-        slot5Address = fnAddress - 5;
-    } else if (fnAddress >= 5 && m_disasm.isPadding(fnAddress - 5, 5, accessor())) {
-        slot5Address = fnAddress - 5;
+    // Pre-function padding (/hotpatch + /FUNCTIONPADMIN).
+    if (fnAddress >= kIndirectJmpSize && m_disasm.isPadding(fnAddress - kIndirectJmpSize, kIndirectJmpSize, accessor())) {
+        plan.slot6Address = fnAddress - kIndirectJmpSize;
+        plan.slot5Address = fnAddress - kRelJmpSize;
+        return plan;
+    }
+    if (fnAddress >= kRelJmpSize && m_disasm.isPadding(fnAddress - kRelJmpSize, kRelJmpSize, accessor())) {
+        plan.slot5Address = fnAddress - kRelJmpSize;
+        return plan;
     }
 
-    // Tiny straight-line terminating function followed by alignment padding (issue #202 style).
-    if (slot5Address == 0) {
-        if (singleByteTerminator) {
-            // Byte at fnAddress + 1 is consumed by the 2-byte short jump; slot starts at fnAddress + 2.
-            if (m_disasm.isPadding(fnAddress + 1, 7, accessor(), false)) {
-                slot6Address = fnAddress + 2;
-                slot5Address = fnAddress + 2;
-            } else if (m_disasm.isPadding(fnAddress + 1, 6, accessor(), false)) {
-                slot5Address = fnAddress + 2;
-            }
-        } else {
-            uint64_t funcEndAddr = 0;
-            for (const auto& inst : functionInsts) {
-                const uint64_t instEnd = inst.getAddress() + inst.size();
-                if (isInt3(inst) || instEnd - (fnAddress + 2) > 127) {
-                    break;
-                }
-                if (ZydisDisassembler::isFuncEnd(inst)) {
-                    funcEndAddr = instEnd;
-                    break;
-                }
-                // Stop on internal branches so mid-function alignment padding is never mistaken
-                // for inter-function padding.
-                if (inst.isBranching()) {
-                    break;
-                }
-            }
+    // Forward alignment padding after a tiny straight-line terminating function.
+    const auto tryForwardSlot = [&](const uint64_t padStart, const uint64_t slotStart) {
+        const uint64_t leadingPad = slotStart - padStart;
+        if (m_disasm.isPadding(padStart, leadingPad + kIndirectJmpSize, accessor(), false)) {
+            plan.slot6Address = slotStart;
+            plan.slot5Address = slotStart;
+        } else if (m_disasm.isPadding(padStart, leadingPad + kRelJmpSize, accessor(), false)) {
+            plan.slot5Address = slotStart;
+        }
+    };
 
-            if (funcEndAddr != 0) {
-                if (m_disasm.isPadding(funcEndAddr, 6, accessor(), false)) {
-                    slot6Address = funcEndAddr;
-                    slot5Address = funcEndAddr;
-                } else if (m_disasm.isPadding(funcEndAddr, 5, accessor(), false)) {
-                    slot5Address = funcEndAddr;
-                }
+    if (singleByteTerminator) {
+        tryForwardSlot(fnAddress + firstInst.size(), shortJmpEnd);
+    } else {
+        for (const auto& inst : functionInsts) {
+            const uint64_t instEnd = inst.getAddress() + inst.size();
+            if (isInt3(inst) || instEnd - shortJmpEnd > kMaxShortJmpForward) {
+                break;
+            }
+            if (ZydisDisassembler::isFuncEnd(inst)) {
+                tryForwardSlot(instEnd, instEnd);
+                break;
+            }
+            // Stop on internal branches so mid-function alignment NOPs are not treated as function-end padding.
+            if (inst.isBranching()) {
+                break;
             }
         }
     }
 
-    if (slot5Address == 0) {
+    if (plan.slot5Address == 0) {
         return std::nullopt;
     }
-
-    HotpatchPlan plan;
-    plan.prologue = std::move(prologue);
-    plan.slot5Address = slot5Address;
-    plan.slot6Address = slot6Address;
     return plan;
 }
 
 bool Detour::applyHotpatch(const uint64_t slotAddress, const insts_t& slotHookInsts, const uint64_t auxAddr, const uint16_t auxSize) {
     assert(slotHookInsts.size() == 1);
     const uint8_t slotSize = static_cast<uint8_t>(slotHookInsts.front().size());
-    assert(slotSize == 5 || slotSize == 6);
+    assert(slotSize == kRelJmpSize || slotSize == kIndirectJmpSize);
 
-    std::array<uint8_t, 2> originalEntryBytes{};
+    std::array<uint8_t, kShortJmpSize> originalEntryBytes{};
     size_t read = 0;
-    if (!accessor().safe_mem_read(m_fnAddress, (uint64_t)originalEntryBytes.data(), originalEntryBytes.size(), read) || read != originalEntryBytes.size()) {
+    if (!accessor().safe_mem_read(m_fnAddress, (uint64_t)originalEntryBytes.data(), kShortJmpSize, read) || read != kShortJmpSize) {
         return false;
     }
 
-    std::array<uint8_t, 6> originalSlotBytes{};
+    std::array<uint8_t, kIndirectJmpSize> originalSlotBytes{};
     read = 0;
     if (!accessor().safe_mem_read(slotAddress, (uint64_t)originalSlotBytes.data(), slotSize, read) || read != slotSize) {
         return false;
     }
 
+    const int64_t relative = static_cast<int64_t>(slotAddress) - static_cast<int64_t>(m_fnAddress + kShortJmpSize);
+    assert(relative >= std::numeric_limits<int8_t>::min() && relative <= std::numeric_limits<int8_t>::max());
+
+    HotpatchState state{
+        auxAddr,
+        auxAddr ? auxSize : static_cast<uint16_t>(0),
+        slotSize,
+        static_cast<int8_t>(relative),
+        originalEntryBytes,
+        originalSlotBytes,
+        {}
+    };
+    std::memcpy(state.hookSlotBytes.data(), slotHookInsts.front().getBytes().data(), slotSize);
+
     const auto entryHookInsts = makeShortJmp(m_fnAddress, slotAddress, getArchType());
-
-    std::array<uint8_t, 2> hookEntryBytes{};
-    std::memcpy(hookEntryBytes.data(), entryHookInsts.front().getBytes().data(), hookEntryBytes.size());
-
-    std::array<uint8_t, 6> hookSlotBytes{};
-    std::memcpy(hookSlotBytes.data(), slotHookInsts.front().getBytes().data(), slotSize);
-
     Log::log("Hotpatch slot instructions:\n" + instsToStr(slotHookInsts, accessor()) + "\n", ErrorLevel::INFO);
     Log::log("Hotpatch entry instructions:\n" + instsToStr(entryHookInsts, accessor()) + "\n", ErrorLevel::INFO);
 
-    // Write the slot jump first while the function entry is still intact, then arm the 2-byte entry jump.
+    // Write the slot jump first while the entry is intact, then arm the short jump.
     MemoryProtector slotProt(slotAddress, slotSize, ProtFlag::RWX, accessor());
     if (!slotProt.isGood()) {
         return false;
     }
-    accessor().mem_copy(slotAddress, (uint64_t)hookSlotBytes.data(), slotSize);
+    accessor().mem_copy(slotAddress, (uint64_t)state.hookSlotBytes.data(), slotSize);
 
     {
-        MemoryProtector entryProt(m_fnAddress, hookEntryBytes.size(), ProtFlag::RWX, accessor());
+        MemoryProtector entryProt(m_fnAddress, kShortJmpSize, ProtFlag::RWX, accessor());
         if (!entryProt.isGood()) {
-            // Undo the slot write; the function entry was never modified.
-            accessor().mem_copy(slotAddress, (uint64_t)originalSlotBytes.data(), slotSize);
+            accessor().mem_copy(slotAddress, (uint64_t)state.originalSlotBytes.data(), slotSize);
             return false;
         }
 
-        m_hotpatch = HotpatchState{
-            slotAddress,
-            slotSize,
-            auxAddr,
-            auxAddr ? auxSize : static_cast<uint16_t>(0),
-            originalEntryBytes,
-            hookEntryBytes,
-            originalSlotBytes,
-            hookSlotBytes
-        };
-
+        m_hotpatch = state;
+        const auto hookEntry = m_hotpatch.hookEntryBytes();
         *m_userTrampVar = m_trampoline;
-        accessor().mem_copy(m_fnAddress, (uint64_t)hookEntryBytes.data(), hookEntryBytes.size());
+        accessor().mem_copy(m_fnAddress, (uint64_t)hookEntry.data(), hookEntry.size());
     }
 
     m_hooked = true;
@@ -297,10 +288,10 @@ void Detour::releaseHotpatchResources() {
         m_trampoline = 0;
         m_trampolineSz = 0;
     }
-    if (m_hotpatch && m_hotpatch->auxAddress) {
-        allocator().free(m_hotpatch->auxAddress, m_hotpatch->auxSize);
+    if (m_hotpatch.auxAddress) {
+        allocator().free(m_hotpatch.auxAddress, m_hotpatch.auxSize);
     }
-    m_hotpatch.reset();
+    m_hotpatch = {};
 }
 
 std::optional<insts_t> Detour::calcNearestSz(
@@ -488,19 +479,20 @@ bool Detour::unHook() {
         return false;
     }
 
-    if (m_hotpatch) {
-        // Restore the 2-byte function entry first so no thread can reach the slot jump, then restore the padding.
+    if (m_hotpatch.active()) {
+        const uint64_t slotAddr = m_hotpatch.slotAddress(m_fnAddress);
+        // Restore entry before padding so no thread can jump to the slot during unhook.
         {
-            MemoryProtector entryProt(m_fnAddress, m_hotpatch->originalEntryBytes.size(), ProtFlag::R | ProtFlag::W | ProtFlag::X, accessor());
+            MemoryProtector entryProt(m_fnAddress, kShortJmpSize, ProtFlag::RWX, accessor());
             if (!entryProt.isGood()) {
                 return false;
             }
-            accessor().mem_copy(m_fnAddress, (uint64_t)m_hotpatch->originalEntryBytes.data(), m_hotpatch->originalEntryBytes.size());
+            accessor().mem_copy(m_fnAddress, (uint64_t)m_hotpatch.originalEntryBytes.data(), kShortJmpSize);
         }
         {
-            MemoryProtector slotProt(m_hotpatch->slotAddress, m_hotpatch->slotSize, ProtFlag::R | ProtFlag::W | ProtFlag::X, accessor());
+            MemoryProtector slotProt(slotAddr, m_hotpatch.slotSize, ProtFlag::RWX, accessor());
             if (slotProt.isGood()) {
-                accessor().mem_copy(m_hotpatch->slotAddress, (uint64_t)m_hotpatch->originalSlotBytes.data(), m_hotpatch->slotSize);
+                accessor().mem_copy(slotAddr, (uint64_t)m_hotpatch.originalSlotBytes.data(), m_hotpatch.slotSize);
             }
         }
 
@@ -532,21 +524,23 @@ bool Detour::unHook() {
 }
 
 bool Detour::reHook() {
-    if (m_hotpatch) {
-        // Restore the slot jump before re-arming the 2-byte function entry.
-        MemoryProtector slotProt(m_hotpatch->slotAddress, m_hotpatch->slotSize, ProtFlag::RWX, accessor());
+    if (m_hotpatch.active()) {
+        const uint64_t slotAddr = m_hotpatch.slotAddress(m_fnAddress);
+        const auto hookEntry = m_hotpatch.hookEntryBytes();
+
+        MemoryProtector slotProt(slotAddr, m_hotpatch.slotSize, ProtFlag::RWX, accessor());
         if (!slotProt.isGood()) {
             return false;
         }
-        accessor().mem_copy(m_hotpatch->slotAddress, (uint64_t)m_hotpatch->hookSlotBytes.data(), m_hotpatch->slotSize);
+        accessor().mem_copy(slotAddr, (uint64_t)m_hotpatch.hookSlotBytes.data(), m_hotpatch.slotSize);
 
         {
-            MemoryProtector entryProt(m_fnAddress, m_hotpatch->hookEntryBytes.size(), ProtFlag::RWX, accessor());
+            MemoryProtector entryProt(m_fnAddress, kShortJmpSize, ProtFlag::RWX, accessor());
             if (!entryProt.isGood()) {
-                accessor().mem_copy(m_hotpatch->slotAddress, (uint64_t)m_hotpatch->originalSlotBytes.data(), m_hotpatch->slotSize);
+                accessor().mem_copy(slotAddr, (uint64_t)m_hotpatch.originalSlotBytes.data(), m_hotpatch.slotSize);
                 return false;
             }
-            accessor().mem_copy(m_fnAddress, (uint64_t)m_hotpatch->hookEntryBytes.data(), m_hotpatch->hookEntryBytes.size());
+            accessor().mem_copy(m_fnAddress, (uint64_t)hookEntry.data(), hookEntry.size());
         }
         return true;
     }

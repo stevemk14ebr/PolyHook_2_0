@@ -112,9 +112,8 @@ bool PLH::ZydisDisassembler::isPadding(uint64_t address, uint64_t size, const Me
 		return false;
 	}
 
-	// For non-exact forward padding, read up to a full x86 instruction past `size` so a multi-byte
-	// alignment NOP starting inside [address, address+size) decodes without truncation.
-	const uint64_t readLen = exact ? size : (size + 14);
+	constexpr uint64_t kMaxX86InstSize = 15;
+	const uint64_t readLen = exact ? size : (size + kMaxX86InstSize - 1);
 	uint8_t stackBuf[32];
 	std::vector<uint8_t> heapBuf;
 	uint8_t* data = stackBuf;
