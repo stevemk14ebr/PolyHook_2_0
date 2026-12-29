@@ -185,8 +185,6 @@ protected:
     bool m_isFollowCallOnFnAddress = true;  // whether follow 'CALL' destination
     std::shared_ptr<IDetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
 
-    static constexpr uint8_t kShortJmpOpcode = 0xEB;
-    static constexpr uint8_t kShortJmpSize = 2;
     static constexpr uint8_t kRelJmpSize = 5;
     static constexpr uint8_t kIndirectJmpSize = 6;
 
@@ -196,33 +194,11 @@ protected:
         uint64_t slot6Address = 0;
     };
 
-    struct HotpatchState {
-        uint64_t auxAddress = 0;
-        uint16_t auxSize = 0;
-        uint8_t slotSize = 0;
-        int8_t slotRel8 = 0;
-        std::array<uint8_t, kShortJmpSize> originalEntryBytes{};
-        std::array<uint8_t, kIndirectJmpSize> originalSlotBytes{};
-        std::array<uint8_t, kIndirectJmpSize> hookSlotBytes{};
-
-        bool active() const { return slotSize != 0; }
-
-        uint64_t slotAddress(uint64_t fnAddress) const {
-            return static_cast<uint64_t>(static_cast<int64_t>(fnAddress + kShortJmpSize) + slotRel8);
-        }
-
-        std::array<uint8_t, kShortJmpSize> hookEntryBytes() const {
-            return { kShortJmpOpcode, static_cast<uint8_t>(slotRel8) };
-        }
-    };
-
-    std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts);
-    bool applyHotpatch(uint64_t slotAddress, const insts_t& slotHookInsts, uint64_t auxAddr = 0, uint16_t auxSize = 0);
-    bool writeHotpatch(const HotpatchState& state, bool updateUserTrampVar = false);
+    std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts) const;
+    bool applyHotpatch(const Instruction& slotJump, uint64_t auxAddr = 0, uint16_t auxSize = 0);
     void releaseHotpatchResources();
 
     bool m_preferHotpatch = false;
-    HotpatchState m_hotpatch;
 
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/
@@ -303,6 +279,34 @@ protected:
         }
         return jmpTblEntries;
     }
+
+private:
+    static constexpr uint8_t kShortJmpOpcode = 0xEB;
+    static constexpr uint8_t kShortJmpSize = 2;
+
+    struct HotpatchState {
+        uint64_t auxAddress = 0;
+        uint16_t auxSize = 0;
+        uint8_t slotSize = 0;
+        int8_t slotRel8 = 0;
+        std::array<uint8_t, kShortJmpSize> originalEntryBytes{};
+        std::array<uint8_t, kIndirectJmpSize> originalSlotBytes{};
+        std::array<uint8_t, kIndirectJmpSize> hookSlotBytes{};
+
+        bool active() const { return slotSize != 0; }
+
+        uint64_t slotAddress(uint64_t fnAddress) const {
+            return static_cast<uint64_t>(static_cast<int64_t>(fnAddress + kShortJmpSize) + slotRel8);
+        }
+
+        std::array<uint8_t, kShortJmpSize> hookEntryBytes() const {
+            return { kShortJmpOpcode, static_cast<uint8_t>(slotRel8) };
+        }
+    };
+
+    bool writeHotpatch(const HotpatchState& state, bool updateUserTrampVar = false);
+
+    HotpatchState m_hotpatch;
 };
 
 /** Before Hook:                                                After hook:

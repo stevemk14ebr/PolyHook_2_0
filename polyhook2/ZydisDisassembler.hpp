@@ -72,7 +72,7 @@ public:
 		NopOrInt3,
 	};
 
-	static bool isPadBytes(const PLH::Instruction& instruction, const PadKind kind = PadKind::NopOnly) {
+	static bool isPadBytes(const PLH::Instruction& instruction, PadKind kind = PadKind::NopOnly) {
 		// supports multi-byte nops
 		if (instruction.getMnemonic() == "nop") {
 			return true;

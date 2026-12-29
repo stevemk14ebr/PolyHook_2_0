@@ -500,14 +500,13 @@ bool x64Detour::hookHotpatch(const insts_t& insts) {
         Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n\n", ErrorLevel::INFO);
     }
 
-    uint64_t slotAddress = plan.slot5Address;
-    insts_t slotHookInsts;
+    std::optional<Instruction> slotJump;
 
     if (directReachable) {
-        slotHookInsts = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x64);
+        slotJump = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x64).front();
     } else {
         const bool useSlot6 = plan.slot6Address != 0;
-        slotAddress = useSlot6 ? plan.slot6Address : plan.slot5Address;
+        const uint64_t slotAddress = useSlot6 ? plan.slot6Address : plan.slot5Address;
         const uint8_t slotSize = useSlot6 ? kIndirectJmpSize : kRelJmpSize;
         auxSize = useSlot6 ? kDestHolderSize : kNearStubSize;
 
@@ -531,16 +530,16 @@ bool x64Detour::hookHotpatch(const insts_t& insts) {
         if (useSlot6) {
             const auto minJump = makex64MinimumJump(slotAddress, m_fnCallback, auxAddr);
             ZydisDisassembler::writeEncoding(minJump[0], accessor());
-            slotHookInsts = { minJump[1] };
+            slotJump = minJump[1];
         } else {
             const auto stubInsts = makex64MinimumJump(auxAddr, m_fnCallback, auxAddr + kIndirectJmpSize);
             ZydisDisassembler::writeEncoding(stubInsts, accessor());
-            slotHookInsts = makeRelJmp(slotAddress, auxAddr, Mode::x64);
+            slotJump = makeRelJmp(slotAddress, auxAddr, Mode::x64).front();
         }
     }
 
-    Log::log("Hotpatch slot: " + int_to_hex(slotAddress) + "\n", ErrorLevel::INFO);
-    if (!applyHotpatch(slotAddress, slotHookInsts, auxAddr, auxSize)) {
+    Log::log("Hotpatch slot: " + int_to_hex(slotJump->getAddress()) + "\n", ErrorLevel::INFO);
+    if (!applyHotpatch(*slotJump, auxAddr, auxSize)) {
         return false;
     }
 

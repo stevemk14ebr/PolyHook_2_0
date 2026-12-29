@@ -134,7 +134,7 @@ bool isInt3(const Instruction& inst) {
 }
 }
 
-std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& functionInsts) {
+std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& functionInsts) const {
     if (functionInsts.empty()) {
         return std::nullopt;
     }
@@ -227,9 +227,9 @@ std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& function
     return plan;
 }
 
-bool Detour::applyHotpatch(const uint64_t slotAddress, const insts_t& slotHookInsts, const uint64_t auxAddr, const uint16_t auxSize) {
-    assert(slotHookInsts.size() == 1);
-    const uint8_t slotSize = static_cast<uint8_t>(slotHookInsts.front().size());
+bool Detour::applyHotpatch(const Instruction& slotJump, const uint64_t auxAddr, const uint16_t auxSize) {
+    const uint64_t slotAddress = slotJump.getAddress();
+    const uint8_t slotSize = static_cast<uint8_t>(slotJump.size());
     assert(slotSize == kRelJmpSize || slotSize == kIndirectJmpSize);
 
     std::array<uint8_t, kShortJmpSize> originalEntryBytes{};
@@ -256,10 +256,10 @@ bool Detour::applyHotpatch(const uint64_t slotAddress, const insts_t& slotHookIn
         originalSlotBytes,
         {}
     };
-    std::memcpy(state.hookSlotBytes.data(), slotHookInsts.front().getBytes().data(), slotSize);
+    std::memcpy(state.hookSlotBytes.data(), slotJump.getBytes().data(), slotSize);
 
     const auto entryHookInsts = makeShortJmp(m_fnAddress, slotAddress, getArchType());
-    Log::log("Hotpatch slot instructions:\n" + instsToStr(slotHookInsts, accessor()) + "\n", ErrorLevel::INFO);
+    Log::log("Hotpatch slot instructions:\n" + instsToStr(insts_t{ slotJump }, accessor()) + "\n", ErrorLevel::INFO);
     Log::log("Hotpatch entry instructions:\n" + instsToStr(entryHookInsts, accessor()) + "\n", ErrorLevel::INFO);
 
     if (!writeHotpatch(state, true)) {

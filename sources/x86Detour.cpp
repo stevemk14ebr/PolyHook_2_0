@@ -191,8 +191,8 @@ bool x86Detour::hookHotpatch(const insts_t& insts) {
         Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n\n", ErrorLevel::INFO);
     }
 
-    const auto slotHookInsts = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x86);
-    if (!applyHotpatch(plan.slot5Address, slotHookInsts)) {
+    const auto slotJump = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x86).front();
+    if (!applyHotpatch(slotJump)) {
         releaseHotpatchResources();
         return false;
     }
