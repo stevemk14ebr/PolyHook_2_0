@@ -1000,15 +1000,15 @@ bool x64Detour::makeTrampoline(insts_t& prologue, insts_t& outJmpTable) {
         assert(captureAddress > (uint64_t) m_trampoline && (captureAddress + destHldrSz) < trampoline_end);
 
         // move inst to trampoline and point instruction to entry
-        const bool isIndirectCall = inst.isCalling() && inst.isIndirect();
+        const bool isIndirect = inst.isIndirect();
         const bool isAbsJmp = vector_contains(instsNeedingAbsJmps, inst);
         auto oldDest = isAbsJmp ? inst.getAbsoluteDestination() : inst.getDestination(accessor());
         inst.setAddress(inst.getAddress() + delta);
-        inst.setDestination(isIndirectCall ? captureAddress : a);
+        inst.setDestination(isIndirect ? captureAddress : a);
 
-        // ff 25 indirect call re-written to point at dest-holder.
-        // e8 direct call, or jmps of any kind point to literal jmp instruction
-        return isIndirectCall
+        // Indirect call (ff 15) / jmp (ff 25) point to an 8-byte dest-holder.
+        // Direct call (e8) / jmp / jcc point to a literal jump-table instruction.
+        return isIndirect
                ? makex64DestHolder(oldDest, captureAddress)
                : makex64MinimumJump(a, oldDest, captureAddress);
     };

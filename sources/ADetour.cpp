@@ -343,8 +343,8 @@ bool Detour::followJmp(insts_t& functionInsts, const uint8_t curDepth) { // NOLI
         return false;
     }
 
-    // not a branching instruction, no resolution needed
-    if (!functionInsts.front().isBranching()) {
+    // not an unconditional branching instruction, no resolution needed
+    if (!functionInsts.front().isBranching() || ZydisDisassembler::isConditionalJump(functionInsts.front())) {
         return true;
     }
 
@@ -406,6 +406,9 @@ bool Detour::expandProlSelfJmps(insts_t& prol, const insts_t& func, uint64_t& mi
                 maxAddr = srcEndAddr;
         }
 
+        if (maxAddr <= prolStart + minProlSz) {
+            continue;
+        }
         minProlSz = maxAddr - prolStart;
 
         // expand prol by one entry size, may fail if prol too small
@@ -446,9 +449,9 @@ void Detour::buildRelocationList(
         if (inst.isBranching()) {
             const uint64_t dest = inst.getDestination(accessor());
             if (dest < prolStart || dest > prolStart + roundProlSz) {
-                //indirect-call always needs an entry (only a dest-holder)
-                //its destination cannot be used for relocating since it is already dereferenced.(ref: inst.getDestination)
-                if (inst.isCalling() && inst.isIndirect()) {
+                // Indirect calls/jmps always need a dest-holder entry because getDestination() returns
+                // the dereferenced target address rather than the pointer-slot address.
+                if (inst.isIndirect()) {
                     instsNeedingEntry.push_back(inst);
                 } else {
                     // can inst just be re-encoded or do we need a tbl entry
