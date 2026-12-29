@@ -20,6 +20,23 @@ Mode x86Detour::getArchType() const {
     return Mode::x86;
 }
 
+x86Detour::detour_scheme_t x86Detour::getDetourScheme() const {
+    return m_detourScheme;
+}
+
+void x86Detour::setDetourScheme(const detour_scheme_t scheme) {
+    m_detourScheme = scheme;
+}
+
+const char* x86Detour::printDetourScheme(const detour_scheme_t scheme) {
+    switch (scheme) {
+    case INLINE: return "INLINE";
+    case HOTPATCH: return "HOTPATCH";
+    case RECOMMENDED: return "RECOMMENDED";
+    default: return "UNKNOWN";
+    }
+}
+
 uint8_t getJmpSize() {
     return 5;
 }
@@ -151,11 +168,15 @@ bool x86Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
-    if (hookHotpatch(insts)) {
+    if ((m_detourScheme & detour_scheme_t::HOTPATCH) != 0 && hookHotpatch(insts)) {
         return true;
     }
 
-    return hookDefault(insts);
+    if ((m_detourScheme & detour_scheme_t::INLINE) != 0 && hookDefault(insts)) {
+        return true;
+    }
+
+    return false;
 }
 
 bool x86Detour::hookHotpatch(const insts_t& insts) {

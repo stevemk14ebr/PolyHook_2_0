@@ -78,12 +78,16 @@ protected:
 
     bool allocate_jump_to_callback(const insts_t& originalInsts);
 
-	bool fitHookInstsIntoPrologue(
+    bool fitHookInstsIntoPrologue(
 		const insts_t& originalInsts,
 		const insts_t& hookInsts,
 		detour_scheme_t chosenScheme
 	);
 };
+
+constexpr x64Detour::detour_scheme_t operator|(x64Detour::detour_scheme_t lhs, x64Detour::detour_scheme_t rhs) {
+    return static_cast<x64Detour::detour_scheme_t>(static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
 
 }
 #endif //POLYHOOK_2_X64DETOUR_HPP

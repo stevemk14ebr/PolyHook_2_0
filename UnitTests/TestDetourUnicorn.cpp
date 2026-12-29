@@ -1262,8 +1262,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
-            PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH);
         REQUIRE(detour.hook() == true); // normal scheme too small, hotpatch fallback succeeds
 
         auto entryBytes = readBytes(h.uc, fnAddr, 2);
@@ -1701,8 +1700,7 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         uint64_t tramp = 0;
         PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
         h.attach(detour);
-        detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
-            PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH);
         REQUIRE(detour.hook() == true);
         auto hooked = h.run(fnAddr, tramp);
         REQUIRE(hooked.hitCount == 1);
@@ -1796,6 +1794,14 @@ TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
         REQUIRE(readBytes(h.uc, fnAddr, 2) == fnBytes);
         REQUIRE(readBytes(h.uc, fnAddr + 2, padding.size()) == padding);
         REQUIRE(h.run(fnAddr).hitCount == 0);
+
+        // Disabling HOTPATCH bit on x86Detour prevents hotpatch fallback on tiny functions.
+        PLH::x86Detour inlineOnly(fnAddr, X86Harness::kCallbackAddr, &tramp);
+        h.attach(inlineOnly);
+        inlineOnly.setDetourScheme(PLH::x86Detour::detour_scheme_t::INLINE);
+        REQUIRE(inlineOnly.getDetourScheme() == PLH::x86Detour::detour_scheme_t::INLINE);
+        REQUIRE(inlineOnly.hook() == false);
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == fnBytes);
     }
 
     SECTION("DefaultDetourAllocator supports 8- and 16-byte bounded allocations for hotpatch slots") {
