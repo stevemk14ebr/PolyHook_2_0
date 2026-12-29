@@ -19,11 +19,6 @@ public:
 
 	std::vector<PLH::Instruction> disassemble(uint64_t firstInstruction, uint64_t start, uint64_t end, const MemAccessor& accessor);
 
-	/**Returns true if the range [address, address+size) consists only of padding instructions
-	 * (INT3 and single or multi-byte NOPs). When exact is false, the final padding instruction
-	 * may extend past address+size (e.g. an 8-byte alignment NOP following a tiny function).**/
-	bool isPadding(uint64_t address, uint64_t size, const MemAccessor& accessor, bool exact = true) const;
-
     // TODO: Move to accessor
 	static void writeEncoding(const PLH::insts_t& instructions, const MemAccessor& accessor) {
 		for (const auto& inst : instructions)
@@ -72,10 +67,23 @@ public:
 			mnemonic == "ret" || mnemonic.find("iret") == 0;
 	}
 
-	static bool isPadBytes(const PLH::Instruction& instruction) {
+	enum class PadKind : uint8_t {
+		NopOnly,
+		NopOrInt3,
+	};
+
+	static bool isPadBytes(const PLH::Instruction& instruction, const PadKind kind = PadKind::NopOnly) {
 		// supports multi-byte nops
-		return instruction.getMnemonic() == "nop";
+		if (instruction.getMnemonic() == "nop") {
+			return true;
+		}
+		return kind == PadKind::NopOrInt3 && instruction.size() == 1 && instruction.getBytes()[0] == 0xCC;
 	}
+
+	/**Returns true if [address, address+size) consists only of padding matching `kind`.
+	 * When `exact` is false, the final padding instruction may extend past address+size.**/
+	bool isPadBytes(uint64_t address, uint64_t size, const MemAccessor& accessor,
+		PadKind kind = PadKind::NopOnly, bool exact = true) const;
 
 	const branch_map_t& getBranchMap() const {
 		return m_branchMap;

@@ -153,11 +153,15 @@ std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& function
         return std::nullopt;
     }
 
+    const auto hasHotpatchPad = [&](const uint64_t addr, const uint64_t size, const bool exact = true) {
+        return m_disasm.isPadBytes(addr, size, accessor(), ZydisDisassembler::PadKind::NopOrInt3, exact);
+    };
+
     insts_t prologue;
     if (singleByteTerminator) {
         const uint64_t padAfterRet = fnAddress + firstInst.size();
         const uint64_t neededPad = kShortJmpSize - firstInst.size();
-        if (!m_disasm.isPadding(padAfterRet, neededPad, accessor(), false)) {
+        if (!hasHotpatchPad(padAfterRet, neededPad, false)) {
             return std::nullopt;
         }
         prologue.push_back(firstInst);
@@ -177,12 +181,12 @@ std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& function
     HotpatchPlan plan{ std::move(prologue), 0, 0 };
 
     // Pre-function padding (/hotpatch + /FUNCTIONPADMIN).
-    if (fnAddress >= kIndirectJmpSize && m_disasm.isPadding(fnAddress - kIndirectJmpSize, kIndirectJmpSize, accessor())) {
+    if (fnAddress >= kIndirectJmpSize && hasHotpatchPad(fnAddress - kIndirectJmpSize, kIndirectJmpSize)) {
         plan.slot6Address = fnAddress - kIndirectJmpSize;
         plan.slot5Address = fnAddress - kRelJmpSize;
         return plan;
     }
-    if (fnAddress >= kRelJmpSize && m_disasm.isPadding(fnAddress - kRelJmpSize, kRelJmpSize, accessor())) {
+    if (fnAddress >= kRelJmpSize && hasHotpatchPad(fnAddress - kRelJmpSize, kRelJmpSize)) {
         plan.slot5Address = fnAddress - kRelJmpSize;
         return plan;
     }
@@ -190,10 +194,10 @@ std::optional<Detour::HotpatchPlan> Detour::planHotpatch(const insts_t& function
     // Forward alignment padding after a tiny straight-line terminating function.
     const auto tryForwardSlot = [&](const uint64_t padStart, const uint64_t slotStart) {
         const uint64_t leadingPad = slotStart - padStart;
-        if (m_disasm.isPadding(padStart, leadingPad + kIndirectJmpSize, accessor(), false)) {
+        if (hasHotpatchPad(padStart, leadingPad + kIndirectJmpSize, false)) {
             plan.slot6Address = slotStart;
             plan.slot5Address = slotStart;
-        } else if (m_disasm.isPadding(padStart, leadingPad + kRelJmpSize, accessor(), false)) {
+        } else if (hasHotpatchPad(padStart, leadingPad + kRelJmpSize, false)) {
             plan.slot5Address = slotStart;
         }
     };

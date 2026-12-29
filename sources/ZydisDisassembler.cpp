@@ -107,7 +107,8 @@ PLH::insts_t PLH::ZydisDisassembler::disassemble(
 	return insVec;
 }
 
-bool PLH::ZydisDisassembler::isPadding(uint64_t address, uint64_t size, const MemAccessor& accessor, const bool exact) const {
+bool PLH::ZydisDisassembler::isPadBytes(uint64_t address, uint64_t size, const MemAccessor& accessor,
+	const PadKind kind, const bool exact) const {
 	if (size == 0) {
 		return false;
 	}
@@ -135,10 +136,9 @@ bool PLH::ZydisDisassembler::isPadding(uint64_t address, uint64_t size, const Me
 		if (ZYAN_FAILED(ZydisDecoderDecodeFull(m_decoder, data + offset, (ZyanUSize)avail, &insInfo, decoded_operands))) {
 			return false;
 		}
-		if (insInfo.mnemonic != ZYDIS_MNEMONIC_NOP && insInfo.mnemonic != ZYDIS_MNEMONIC_INT3) {
-			return false;
-		}
-		if (insInfo.length == 0 || (exact && offset + insInfo.length > size)) {
+		const bool isPad = insInfo.mnemonic == ZYDIS_MNEMONIC_NOP ||
+			(kind == PadKind::NopOrInt3 && insInfo.mnemonic == ZYDIS_MNEMONIC_INT3);
+		if (!isPad || insInfo.length == 0 || (exact && offset + insInfo.length > size)) {
 			return false;
 		}
 		offset += insInfo.length;
