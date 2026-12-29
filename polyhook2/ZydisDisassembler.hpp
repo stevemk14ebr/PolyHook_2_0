@@ -19,6 +19,11 @@ public:
 
 	std::vector<PLH::Instruction> disassemble(uint64_t firstInstruction, uint64_t start, uint64_t end, const MemAccessor& accessor);
 
+	/**Returns true if the range [address, address+size) consists only of padding instructions
+	 * (INT3 and single or multi-byte NOPs). When exact is false, the final padding instruction
+	 * may extend past address+size (e.g. an 8-byte alignment NOP following a tiny function).**/
+	bool isPadding(uint64_t address, uint64_t size, const MemAccessor& accessor, bool exact = true) const;
+
     // TODO: Move to accessor
 	static void writeEncoding(const PLH::insts_t& instructions, const MemAccessor& accessor) {
 		for (const auto& inst : instructions)

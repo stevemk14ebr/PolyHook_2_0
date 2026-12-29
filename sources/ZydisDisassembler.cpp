@@ -107,6 +107,47 @@ PLH::insts_t PLH::ZydisDisassembler::disassemble(
 	return insVec;
 }
 
+bool PLH::ZydisDisassembler::isPadding(uint64_t address, uint64_t size, const MemAccessor& accessor, const bool exact) const {
+	if (size == 0) {
+		return false;
+	}
+
+	// For non-exact forward padding, read up to a full x86 instruction past `size` so a multi-byte
+	// alignment NOP starting inside [address, address+size) decodes without truncation.
+	const uint64_t readLen = exact ? size : (size + 14);
+	uint8_t stackBuf[32];
+	std::vector<uint8_t> heapBuf;
+	uint8_t* data = stackBuf;
+	if (readLen > sizeof(stackBuf)) {
+		heapBuf.resize(readLen);
+		data = heapBuf.data();
+	}
+
+	size_t read = 0;
+	if (!accessor.safe_mem_read(address, (uint64_t)data, readLen, read) || read < size) {
+		return false;
+	}
+
+	ZydisDecodedOperand decoded_operands[ZYDIS_MAX_OPERAND_COUNT];
+	ZydisDecodedInstruction insInfo;
+	uint64_t offset = 0;
+	while (offset < size) {
+		const uint64_t avail = exact ? (size - offset) : (read - offset);
+		if (ZYAN_FAILED(ZydisDecoderDecodeFull(m_decoder, data + offset, (ZyanUSize)avail, &insInfo, decoded_operands))) {
+			return false;
+		}
+		if (insInfo.mnemonic != ZYDIS_MNEMONIC_NOP && insInfo.mnemonic != ZYDIS_MNEMONIC_INT3) {
+			return false;
+		}
+		if (insInfo.length == 0 || (exact && offset + insInfo.length > size)) {
+			return false;
+		}
+		offset += insInfo.length;
+	}
+
+	return exact ? (offset == size) : (offset >= size);
+}
+
 bool PLH::ZydisDisassembler::getOpStr(ZydisDecodedInstruction* pInstruction, const ZydisDecodedOperand* decoded_operands, uint64_t addr, std::string* pOpStrOut) {
 	char buffer[256];
 	if (ZYAN_SUCCESS(ZydisFormatterFormatInstruction(m_formatter, pInstruction, decoded_operands, pInstruction->operand_count, buffer, sizeof(buffer), addr, ZYAN_NULL))) {

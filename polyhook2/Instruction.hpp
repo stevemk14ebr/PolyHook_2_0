@@ -501,7 +501,7 @@ inline PLH::insts_t makex64MinimumJump(const uint64_t address, const uint64_t de
 	return { specialDest, Instruction(address, disp, 2, true, true, bytes, "jmp", ss.str(), Mode::x64) };
 }
 
-inline PLH::insts_t makex86Jmp(const uint64_t address, const uint64_t destination) {
+inline PLH::insts_t makeRelJmp(const uint64_t address, const uint64_t destination, Mode mode) {
 	Instruction::Displacement disp{ 0 };
 	disp.Relative = Instruction::calculateRelativeDisplacement<int32_t>(address, destination, 5);
 
@@ -509,7 +509,26 @@ inline PLH::insts_t makex86Jmp(const uint64_t address, const uint64_t destinatio
 	bytes[0] = 0xE9;
 	memcpy(&bytes[1], &disp.Relative, 4);
 
-	return { Instruction(address, disp, 1, true, false, bytes, "jmp", PLH::int_to_hex(destination), Mode::x86) };
+	return { Instruction(address, disp, 1, true, false, bytes, "jmp", PLH::int_to_hex(destination), mode) };
+}
+
+inline PLH::insts_t makex86Jmp(const uint64_t address, const uint64_t destination) {
+	return makeRelJmp(address, destination, Mode::x86);
+}
+
+/**Write a 2 byte short jump (EB rel8). The destination must be within [-128, 127] bytes of the
+ * address following the jump.**/
+inline PLH::insts_t makeShortJmp(const uint64_t address, const uint64_t destination, Mode mode) {
+	Instruction::Displacement disp{ 0 };
+	const int64_t relative = static_cast<int64_t>(destination) - static_cast<int64_t>(address + 2);
+	assert(relative >= -128 && relative <= 127);
+	disp.Relative = static_cast<int8_t>(relative);
+
+	std::vector<uint8_t> bytes(2);
+	bytes[0] = 0xEB;
+	bytes[1] = static_cast<uint8_t>(disp.Relative);
+
+	return { Instruction(address, disp, 1, true, false, bytes, "jmp", PLH::int_to_hex(destination), mode) };
 }
 
 inline PLH::insts_t makeAgnosticJmp(const uint64_t address, const uint64_t destination) {

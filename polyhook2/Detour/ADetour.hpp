@@ -13,6 +13,8 @@
 #include "polyhook2/Misc.hpp"
 #include "polyhook2/RangeAllocator.hpp"
 
+#include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -66,6 +68,7 @@ public:
 private:
     RangeAllocator m_rangeAllocator;
     std::mutex m_mutex;
+    std::atomic<size_t> m_trackedCount{0};
     std::unordered_set<uint64_t> m_rangedAllocs;
     std::unordered_map<uint64_t, size_t> m_alignedAllocs;
 };
@@ -89,10 +92,8 @@ public:
     virtual ~Detour() {
         if (m_hooked) {
             unHook();
-        } else if (m_trampoline) {
-            allocator().free(m_trampoline, m_trampolineSz);
-            m_trampoline = 0;
-            m_trampolineSz = 0;
+        } else {
+            releaseHotpatchResources();
         }
     }
 
@@ -116,6 +117,15 @@ public:
     void setMaxDepth(uint8_t maxDepth);
 
     void setIsFollowCallOnFnAddress(bool value);
+
+    /**Prefer the hotpatch hooking scheme when the target function can be hotpatched. Hotpatch uses a
+     * 2-byte short jump at the function entry and a 5- or 6-byte jump in adjacent padding (Microsoft's
+     * /hotpatch + /FUNCTIONPADMIN layout, or alignment padding around tiny functions). If the function
+     * cannot be hotpatched the normal detour scheme is used as a fallback. Even when disabled, hotpatch
+     * is attempted as a fallback when the normal scheme fails, allowing tiny functions to be hooked.**/
+    void setHotpatch(bool enabled);
+
+    bool getHotpatch() const;
 
     bool setAllocator(std::shared_ptr<IDetourAllocator> alloc) {
         if (m_hooked) {
@@ -176,6 +186,38 @@ protected:
     uint32_t m_hookSize = 0;
     bool m_isFollowCallOnFnAddress = true;  // whether follow 'CALL' destination
     std::shared_ptr<IDetourAllocator> m_allocator = std::make_shared<DefaultDetourAllocator>();
+
+    struct HotpatchPlan {
+        insts_t prologue;                // instructions relocated into the trampoline (may be expanded)
+        uint64_t slot5Address = 0;       // 5-byte padding slot (for E9 rel32)
+        uint64_t slot6Address = 0;       // 6-byte padding slot (for x64 /FUNCTIONPADMIN FF 25 rel32), 0 if unavailable
+    };
+
+    struct HotpatchState {
+        uint64_t slotAddress = 0;
+        uint8_t slotSize = 0;            // 5 (E9 rel32) or 6 (FF 25 rel32)
+        uint64_t auxAddress = 0;         // optional 8-byte dest holder or 16-byte near stub
+        uint16_t auxSize = 0;
+        std::array<uint8_t, 2> originalEntryBytes{};
+        std::array<uint8_t, 2> hookEntryBytes{};
+        std::array<uint8_t, 6> originalSlotBytes{};
+        std::array<uint8_t, 6> hookSlotBytes{};
+    };
+
+    /**Builds a hotpatch plan for the given function if the entry can be patched with a 2-byte
+     * short jump and a 5- or 6-byte jump slot exists either in the padding before the function
+     * (Microsoft /hotpatch + /FUNCTIONPADMIN layout) or in the padding after a tiny terminating function.**/
+    std::optional<HotpatchPlan> planHotpatch(const insts_t& functionInsts);
+
+    /**Applies the two-phase hotpatch write (5- or 6-byte slot jump first, then 2-byte entry jump)
+     * and commits hook state only on success.**/
+    bool applyHotpatch(uint64_t slotAddress, const insts_t& slotHookInsts, uint64_t auxAddr = 0, uint16_t auxSize = 0);
+
+    /**Frees the trampoline and hotpatch stub allocations and clears hotpatch state.**/
+    void releaseHotpatchResources();
+
+    bool m_preferHotpatch = false;
+    std::optional<HotpatchState> m_hotpatch;
 
     /**Walks the given vector of instructions and sets roundedSz to the lowest size possible that doesn't split any instructions and is greater than minSz.
     If end of function is encountered before this condition an empty optional is returned. Returns instructions in the range start to adjusted end**/

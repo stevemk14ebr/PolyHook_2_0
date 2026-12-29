@@ -151,6 +151,56 @@ bool x86Detour::hook() {
     // update given fn address to resolved one
     m_fnAddress = insts.front().getAddress();
 
+    if (m_preferHotpatch) {
+        if (hookHotpatch(insts)) {
+            return true;
+        }
+        Log::log("Hotpatch scheme not applicable, falling back to default detour scheme", ErrorLevel::INFO);
+    }
+
+    if (hookDefault(insts)) {
+        return true;
+    }
+
+    if (!m_preferHotpatch && hookHotpatch(insts)) {
+        return true;
+    }
+
+    return false;
+}
+
+bool x86Detour::hookHotpatch(const insts_t& insts) {
+    auto planOpt = planHotpatch(insts);
+    if (!planOpt) {
+        return false;
+    }
+    auto plan = std::move(*planOpt);
+
+    Log::log("Hotpatch slot: " + int_to_hex(plan.slot5Address) + "\n", ErrorLevel::INFO);
+    Log::log("Hotpatch prologue:\n" + instsToStr(plan.prologue, accessor()) + "\n", ErrorLevel::INFO);
+
+    insts_t jmpTblOpt;
+    if (!makeTrampoline(plan.prologue, jmpTblOpt)) {
+        releaseHotpatchResources();
+        return false;
+    }
+
+    auto tramp_instructions = m_disasm.disassemble(m_trampoline, m_trampoline, m_trampoline + m_trampolineSz, accessor());
+    Log::log("Trampoline:\n" + instsToStr(tramp_instructions, accessor()) + "\n\n", ErrorLevel::INFO);
+    if (!jmpTblOpt.empty()) {
+        Log::log("Trampoline Jmp Tbl:\n" + instsToStr(jmpTblOpt, accessor()) + "\n\n", ErrorLevel::INFO);
+    }
+
+    const auto slotHookInsts = makeRelJmp(plan.slot5Address, m_fnCallback, Mode::x86);
+    if (!applyHotpatch(plan.slot5Address, slotHookInsts)) {
+        releaseHotpatchResources();
+        return false;
+    }
+
+    return true;
+}
+
+bool x86Detour::hookDefault(const insts_t& insts) {
     // --------------- END RECURSIVE JMP RESOLUTION ---------------------
 
     uint64_t minProlSz = getJmpSize(); // min size of patches that may split instructions

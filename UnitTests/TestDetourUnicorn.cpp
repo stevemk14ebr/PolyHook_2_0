@@ -1171,3 +1171,657 @@ TEST_CASE("Unicorn emulated DetourAllocator failure and cleanup behavior", "[Uni
         REQUIRE(detour.setAllocator(otherAlloc) == true);
     }
 }
+
+TEST_CASE("Unicorn emulated hotpatch scheme", "[Unicorn][Hotpatch]") {
+    auto readBytes = [](uc_engine* uc, uint64_t addr, size_t size) {
+        std::vector<uint8_t> bytes(size);
+        REQUIRE(uc_mem_read(uc, addr, bytes.data(), size) == UC_ERR_OK);
+        return bytes;
+    };
+
+    SECTION("x64Detour Microsoft /hotpatch layout, reHook, and unHook") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 5;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        auto tail = assembleAt(asmjit::Arch::kX64, fnAddr + 2, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x1234);
+            a.ret();
+        });
+        std::vector<uint8_t> fnBytes = {0x66, 0x90}; // 2-byte nop hotpatch prologue
+        fnBytes.insert(fnBytes.end(), tail.begin(), tail.end());
+        std::vector<uint8_t> padding(5, 0xCC);
+
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        auto baseline = h.run(fnAddr);
+        REQUIRE(baseline.rax == 0x1234);
+        REQUIRE(baseline.hitCount == 0);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        REQUIRE(detour.getHotpatch() == false);
+        detour.setHotpatch(true);
+        REQUIRE(detour.getHotpatch() == true);
+        REQUIRE(detour.hook() == true);
+        REQUIRE(tramp != 0);
+        REQUIRE(h.alloc->liveAllocCount() == 1); // trampoline only, callback is in rel32 range
+
+        auto slotBytes = readBytes(h.uc, slotAddr, 5);
+        REQUIRE(slotBytes[0] == 0xE9);
+        int32_t slotDisp = 0;
+        std::memcpy(&slotDisp, &slotBytes[1], sizeof(slotDisp));
+        REQUIRE(static_cast<uint64_t>(static_cast<int64_t>(slotAddr + 5) + slotDisp) == X64Harness::kCallbackAddr);
+
+        auto entryBytes = readBytes(h.uc, fnAddr, 2);
+        REQUIRE(entryBytes[0] == 0xEB);
+        REQUIRE(entryBytes[1] == 0xF9);
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x1235);
+        REQUIRE(hooked.trace.visited(X64Harness::kCallbackAddr));
+        REQUIRE(hooked.trace.visited(tramp));
+
+        // Simulate a third party restoring the original bytes, then reHook.
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+        REQUIRE(detour.reHook() == true);
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == slotBytes);
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == entryBytes);
+        auto rehooked = h.run(fnAddr, tramp);
+        REQUIRE(rehooked.hitCount == 1);
+        REQUIRE(rehooked.rax == 0x1235);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+
+        auto afterUnhook = h.run(fnAddr);
+        REQUIRE(afterUnhook.rax == 0x1234);
+        REQUIRE(afterUnhook.hitCount == 0);
+    }
+
+    SECTION("x64Detour tiny function falls back to hotpatch using forward padding") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x300;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/0);
+
+        // Non-padding bytes before the function force the forward-padding slot.
+        const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+        const std::vector<uint8_t> fnBytes = {0xF3, 0xC3}; // rep ret
+        const std::vector<uint8_t> padding(8, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr + 2, padding.data(), padding.size()) == UC_ERR_OK);
+
+        auto baseline = h.run(fnAddr);
+        REQUIRE(baseline.hitCount == 0);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
+            PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
+        REQUIRE(detour.hook() == true); // normal scheme too small, hotpatch fallback succeeds
+
+        auto entryBytes = readBytes(h.uc, fnAddr, 2);
+        REQUIRE(entryBytes[0] == 0xEB);
+        REQUIRE(entryBytes[1] == 0x00);
+        REQUIRE(readBytes(h.uc, fnAddr + 2, 1)[0] == 0xE9);
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.trace.visited(X64Harness::kCallbackAddr));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, fnAddr - 5, 5) == before);
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == fnBytes);
+        REQUIRE(readBytes(h.uc, fnAddr + 2, padding.size()) == padding);
+        REQUIRE(h.run(fnAddr).hitCount == 0);
+    }
+
+    SECTION("x64Detour /FUNCTIONPADMIN 6-byte slot uses FF 25 rel32 and 8-byte holder for far callback") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 6;
+        const uint64_t farCallbackAddr = 0x340008000ULL;
+        REQUIRE(uc_mem_map(h.uc, farCallbackAddr, X64Harness::kDataSize, UC_PROT_ALL) == UC_ERR_OK);
+        h.writeCallbackStub(farCallbackAddr, /*addReturnDelta=*/1);
+
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+            a.sub(asmjit::x86::rsp, 0x28);
+            a.mov(asmjit::x86::rax, 0x1111);
+            a.add(asmjit::x86::rsp, 0x28);
+            a.ret();
+        });
+        const std::vector<uint8_t> padding(6, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        REQUIRE(detour.hook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 2); // trampoline + 8-byte holder
+
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0xF8}); // jmp $-6
+        auto slotBytes = readBytes(h.uc, slotAddr, 6);
+        REQUIRE(slotBytes[0] == 0xFF);
+        REQUIRE(slotBytes[1] == 0x25);
+        int32_t holderDisp = 0;
+        std::memcpy(&holderDisp, &slotBytes[2], sizeof(holderDisp));
+        const uint64_t holderAddr = static_cast<uint64_t>(static_cast<int64_t>(slotAddr + 6) + holderDisp);
+        uint64_t holderTarget = 0;
+        REQUIRE(uc_mem_read(h.uc, holderAddr, &holderTarget, sizeof(holderTarget)) == UC_ERR_OK);
+        REQUIRE(holderTarget == farCallbackAddr);
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x1112);
+        REQUIRE(hooked.trace.visited(farCallbackAddr));
+        REQUIRE(hooked.trace.visited(tramp));
+
+        // Verify reHook restores the 6-byte FF 25 slot and 2-byte EB F8 entry.
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+        REQUIRE(detour.reHook() == true);
+        REQUIRE(readBytes(h.uc, slotAddr, 6) == slotBytes);
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0xF8});
+        REQUIRE(h.run(fnAddr, tramp).rax == 0x1112);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
+        REQUIRE(readBytes(h.uc, slotAddr, 6) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        REQUIRE(h.run(fnAddr).rax == 0x1111);
+    }
+
+    SECTION("x64Detour hotpatch far callback uses near stub when only 5 bytes of padding exist") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 5;
+        const uint64_t farCallbackAddr = 0x340008000ULL;
+        REQUIRE(uc_mem_map(h.uc, farCallbackAddr, X64Harness::kDataSize, UC_PROT_ALL) == UC_ERR_OK);
+        h.writeCallbackStub(farCallbackAddr, /*addReturnDelta=*/1);
+
+        auto tail = assembleAt(asmjit::Arch::kX64, fnAddr + 2, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x1111);
+            a.ret();
+        });
+        std::vector<uint8_t> fnBytes = {0x66, 0x90};
+        fnBytes.insert(fnBytes.end(), tail.begin(), tail.end());
+        const uint8_t prevFuncRet = 0xC3;
+        std::vector<uint8_t> padding(5, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, fnAddr - 6, &prevFuncRet, 1) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setHotpatch(true);
+        REQUIRE(detour.hook() == true);
+        REQUIRE(h.alloc->liveAllocCount() >= 2); // trampoline + near callback stub
+
+        auto slotBytes = readBytes(h.uc, slotAddr, 5);
+        REQUIRE(slotBytes[0] == 0xE9);
+        int32_t slotDisp = 0;
+        std::memcpy(&slotDisp, &slotBytes[1], sizeof(slotDisp));
+        const uint64_t stubAddr = static_cast<uint64_t>(static_cast<int64_t>(slotAddr + 5) + slotDisp);
+        REQUIRE(stubAddr != farCallbackAddr);
+        REQUIRE(static_cast<int64_t>(stubAddr - (slotAddr + 5)) >= std::numeric_limits<int32_t>::min());
+        REQUIRE(static_cast<int64_t>(stubAddr - (slotAddr + 5)) <= std::numeric_limits<int32_t>::max());
+
+        auto stubBytes = readBytes(h.uc, stubAddr, 14);
+        const std::vector<uint8_t> expectedJmp = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+        REQUIRE(std::equal(expectedJmp.begin(), expectedJmp.end(), stubBytes.begin()));
+        uint64_t holderTarget = 0;
+        std::memcpy(&holderTarget, &stubBytes[6], sizeof(holderTarget));
+        REQUIRE(holderTarget == farCallbackAddr);
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x1112);
+        REQUIRE(hooked.trace.visited(farCallbackAddr));
+        REQUIRE(hooked.trace.visited(tramp));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        REQUIRE(h.run(fnAddr).rax == 0x1111);
+    }
+
+    SECTION("x64Detour hotpatch cleans up when near stub allocation fails") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 5;
+        const uint64_t farCallbackAddr = 0x340008000ULL;
+        REQUIRE(uc_mem_map(h.uc, farCallbackAddr, X64Harness::kDataSize, UC_PROT_ALL) == UC_ERR_OK);
+        h.writeCallbackStub(farCallbackAddr, /*addReturnDelta=*/1);
+
+        auto tail = assembleAt(asmjit::Arch::kX64, fnAddr + 2, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x1111);
+            a.ret();
+        });
+        std::vector<uint8_t> fnBytes = {0x66, 0x90};
+        fnBytes.insert(fnBytes.end(), tail.begin(), tail.end());
+        std::vector<uint8_t> padding(5, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        h.alloc->failAtAllocation(2); // 1=trampoline succeeds, 2=near stub fails
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, farCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
+            PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
+        detour.setHotpatch(true);
+        REQUIRE(detour.hook() == false);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        REQUIRE(tramp == 0);
+    }
+
+    SECTION("x64Detour hotpatch supports real >2-byte /hotpatch prologues and multi-byte NOP padding") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 5;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        // Real MSVC x64 /hotpatch style: 4-byte first instruction (`sub rsp, 0x28`), 5-byte NOP padding before entry.
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+            a.sub(asmjit::x86::rsp, 0x28);
+            a.mov(asmjit::x86::rax, 0x5555);
+            a.add(asmjit::x86::rsp, 0x28);
+            a.ret();
+        });
+        REQUIRE(fnBytes.size() >= 4);
+        const std::vector<uint8_t> padding = {0x0F, 0x1F, 0x44, 0x00, 0x00}; // 5-byte NOP
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(fnAddr).rax == 0x5555);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        REQUIRE(detour.hook() == true);
+
+        // Only the first 2 bytes of the 4-byte `sub rsp, 0x28` are overwritten.
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0xF9});
+        REQUIRE(readBytes(h.uc, fnAddr + 2, 2) == std::vector<uint8_t>(fnBytes.begin() + 2, fnBytes.begin() + 4));
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x5556);
+        REQUIRE(hooked.trace.visited(X64Harness::kCallbackAddr));
+        REQUIRE(hooked.trace.visited(tramp));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        REQUIRE(h.run(fnAddr).rax == 0x5555);
+    }
+
+    SECTION("x64Detour hotpatch translates RIP-relative first instruction cleanly") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 5;
+        const uint64_t dataAddr = X64Harness::kCodeBase + 0x800;
+        const uint64_t dataVal = 0xCAFEBABEULL;
+        REQUIRE(uc_mem_write(h.uc, dataAddr, &dataVal, sizeof(dataVal)) == UC_ERR_OK);
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        // 7-byte RIP-relative load as first instruction; trampoline lives >2GB away so translation is required.
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [&](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rip, static_cast<int32_t>(dataAddr - (fnAddr + 7))));
+            a.ret();
+        });
+        const std::vector<uint8_t> padding(5, 0x90);
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(fnAddr).rax == dataVal);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+        REQUIRE(detour.hook() == true);
+
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0xF9});
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == dataVal + 1);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(h.alloc->totalAllocCount() == h.alloc->totalFreeCount());
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        REQUIRE(h.run(fnAddr).rax == dataVal);
+    }
+
+    SECTION("x64Detour hotpatch handles 1-byte ret and tiny straight-line functions safely") {
+        X64Harness h;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        // Case 1: 1-byte `ret` followed by 6 bytes of INT3 padding (no pre-padding) succeeds via forward slot.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x200;
+            const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+            const std::vector<uint8_t> fnAndPad = {0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC};
+            REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnAndPad.data(), fnAndPad.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            REQUIRE(detour.hook() == true);
+            REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0x00});
+            REQUIRE(readBytes(h.uc, fnAddr + 2, 1)[0] == 0xE9);
+
+            auto hooked = h.run(fnAddr, tramp);
+            REQUIRE(hooked.hitCount == 1);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, fnAndPad.size()) == fnAndPad);
+        }
+
+        // Case 2: 1-byte `ret` immediately followed by next function's `push rbp` (no trailing pad)
+        // must NOT overwrite the next function, even when 5 bytes of pre-padding exist.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x300;
+            const std::vector<uint8_t> padding(5, 0xCC);
+            const std::vector<uint8_t> adjacent = {0xC3, 0x55, 0x48, 0x89, 0xE5, 0x5D, 0xC3};
+            REQUIRE(uc_mem_write(h.uc, fnAddr - 5, padding.data(), padding.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, adjacent.data(), adjacent.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            REQUIRE(detour.hook() == false);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr - 5, 5) == padding);
+            REQUIRE(readBytes(h.uc, fnAddr, adjacent.size()) == adjacent);
+        }
+
+        // Case 3: `rep ret` followed by an 8-byte alignment NOP (`0F 1F 84 00 00 00 00 00`) hooks via forward slot.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x380;
+            const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+            const std::vector<uint8_t> fnBytes = {0xF3, 0xC3};
+            const std::vector<uint8_t> nop8 = {0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00};
+            REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr + 2, nop8.data(), nop8.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            REQUIRE(detour.hook() == true);
+            REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0x00});
+            REQUIRE(readBytes(h.uc, fnAddr + 2, 1)[0] == 0xE9);
+
+            auto hooked = h.run(fnAddr, tramp);
+            REQUIRE(hooked.hitCount == 1);
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+            REQUIRE(readBytes(h.uc, fnAddr + 2, nop8.size()) == nop8);
+        }
+
+        // Case 4: 3-byte `xor eax, eax; ret` followed by forward padding hooks via fallback.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x400;
+            const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+            const std::vector<uint8_t> fnBytes = {0x31, 0xC0, 0xC3};
+            const std::vector<uint8_t> afterPad(5, 0xCC);
+            REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr + 3, afterPad.data(), afterPad.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            REQUIRE(detour.hook() == true);
+            REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0x01});
+            REQUIRE(readBytes(h.uc, fnAddr + 2, 1)[0] == 0xC3);
+            REQUIRE(readBytes(h.uc, fnAddr + 3, 1)[0] == 0xE9);
+
+            auto hooked = h.run(fnAddr, tramp);
+            REQUIRE(hooked.hitCount == 1);
+            REQUIRE(hooked.rax == 1); // xor eax,eax -> 0, callback adds +1
+
+            REQUIRE(detour.unHook() == true);
+            REQUIRE(h.alloc->liveAllocCount() == 0);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+            REQUIRE(readBytes(h.uc, fnAddr + 3, afterPad.size()) == afterPad);
+        }
+    }
+
+    SECTION("x64Detour HOTPATCH rejects unsafe entries and respects scheme bitmask") {
+        X64Harness h;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        // 1-byte non-terminating first instruction (`push rbp; mov rbp, rsp`) must not be split by hotpatch.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+            const std::vector<uint8_t> padding(5, 0xCC);
+            auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+                a.push(asmjit::x86::rbp);
+                a.mov(asmjit::x86::rbp, asmjit::x86::rsp);
+                a.mov(asmjit::x86::rax, 0x77);
+                a.pop(asmjit::x86::rbp);
+                a.ret();
+            });
+            REQUIRE(uc_mem_write(h.uc, fnAddr - 5, padding.data(), padding.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            REQUIRE(detour.hook() == false);
+            REQUIRE(readBytes(h.uc, fnAddr - 5, 5) == padding);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        }
+
+        // Mid-function alignment NOPs after an early return reachable past a branch must NOT be used as forward slot.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x200;
+            const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+            auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+                auto cont = a.newLabel();
+                a.test(asmjit::x86::rcx, asmjit::x86::rcx);
+                a.jnz(cont);
+                a.ret();
+                a.nop();
+                a.nop();
+                a.nop();
+                a.nop();
+                a.nop();
+                a.bind(cont);
+                a.mov(asmjit::x86::rax, 1);
+                a.ret();
+            });
+            REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::HOTPATCH);
+            REQUIRE(detour.hook() == false);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        }
+
+        // Disabling HOTPATCH bit prevents hotpatch fallback on tiny functions.
+        {
+            const uint64_t fnAddr = X64Harness::kCodeBase + 0x300;
+            const std::vector<uint8_t> fnBytes = {0xF3, 0xC3};
+            const std::vector<uint8_t> pad(8, 0xCC);
+            REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+            REQUIRE(uc_mem_write(h.uc, fnAddr + 2, pad.data(), pad.size()) == UC_ERR_OK);
+
+            uint64_t tramp = 0;
+            PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+            h.attach(detour);
+            detour.setDetourScheme(PLH::x64Detour::detour_scheme_t::VALLOC2);
+            REQUIRE(detour.hook() == false);
+            REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        }
+    }
+
+    SECTION("x64Detour hotpatch falls back to normal scheme when function is not hotpatchable") {
+        X64Harness h;
+        const uint64_t fnAddr = X64Harness::kCodeBase + 0x100;
+        h.writeCallbackStub(X64Harness::kCallbackAddr, /*addReturnDelta=*/1);
+
+        const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+        auto fnBytes = assembleAt(asmjit::Arch::kX64, fnAddr, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::rax, 0x2222);
+            a.ret();
+        });
+        REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        uint64_t tramp = 0;
+        PLH::x64Detour detour(fnAddr, X64Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setDetourScheme(static_cast<PLH::x64Detour::detour_scheme_t>(
+            PLH::x64Detour::detour_scheme_t::VALLOC2 | PLH::x64Detour::detour_scheme_t::HOTPATCH));
+        detour.setHotpatch(true);
+        REQUIRE(detour.hook() == true);
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.rax == 0x2223);
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+    }
+
+    SECTION("x86Detour Microsoft /hotpatch layout, reHook, and unHook") {
+        X86Harness h;
+        const uint64_t fnAddr = X86Harness::kCodeBase + 0x100;
+        const uint64_t slotAddr = fnAddr - 5;
+        h.writeCallbackStub(/*addReturnDelta=*/1);
+
+        auto tail = assembleAt(asmjit::Arch::kX86, fnAddr + 2, [](asmjit::x86::Assembler& a) {
+            a.mov(asmjit::x86::eax, 0x1234);
+            a.ret();
+        });
+        std::vector<uint8_t> fnBytes = {0x8B, 0xFF}; // mov edi, edi hotpatch prologue
+        fnBytes.insert(fnBytes.end(), tail.begin(), tail.end());
+        std::vector<uint8_t> padding(5, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(fnAddr).eax == 0x1234);
+
+        uint64_t tramp = 0;
+        PLH::x86Detour detour(fnAddr, X86Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        detour.setHotpatch(true);
+        REQUIRE(detour.hook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 1);
+
+        auto slotBytes = readBytes(h.uc, slotAddr, 5);
+        REQUIRE(slotBytes[0] == 0xE9);
+        int32_t slotDisp = 0;
+        std::memcpy(&slotDisp, &slotBytes[1], sizeof(slotDisp));
+        REQUIRE(static_cast<uint32_t>(slotAddr + 5 + slotDisp) == X86Harness::kCallbackAddr);
+        auto entryBytes = readBytes(h.uc, fnAddr, 2);
+        REQUIRE(entryBytes == std::vector<uint8_t>{0xEB, 0xF9});
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.eax == 0x1235);
+
+        REQUIRE(uc_mem_write(h.uc, slotAddr, padding.data(), padding.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+        REQUIRE(detour.reHook() == true);
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == slotBytes);
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == entryBytes);
+        REQUIRE(h.run(fnAddr, tramp).hitCount == 1);
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, slotAddr, 5) == padding);
+        REQUIRE(readBytes(h.uc, fnAddr, fnBytes.size()) == fnBytes);
+        auto afterUnhook = h.run(fnAddr);
+        REQUIRE(afterUnhook.eax == 0x1234);
+        REQUIRE(afterUnhook.hitCount == 0);
+    }
+
+    SECTION("x86Detour tiny function falls back to hotpatch using forward padding") {
+        X86Harness h;
+        const uint64_t fnAddr = X86Harness::kCodeBase + 0x300;
+        h.writeCallbackStub(/*addReturnDelta=*/0);
+
+        const std::vector<uint8_t> before = {0x55, 0x8B, 0xEC, 0x55, 0x8B};
+        const std::vector<uint8_t> fnBytes = {0xF3, 0xC3}; // rep ret
+        const std::vector<uint8_t> padding(8, 0xCC);
+        REQUIRE(uc_mem_write(h.uc, fnAddr - 5, before.data(), before.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr, fnBytes.data(), fnBytes.size()) == UC_ERR_OK);
+        REQUIRE(uc_mem_write(h.uc, fnAddr + 2, padding.data(), padding.size()) == UC_ERR_OK);
+
+        REQUIRE(h.run(fnAddr).hitCount == 0);
+
+        uint64_t tramp = 0;
+        PLH::x86Detour detour(fnAddr, X86Harness::kCallbackAddr, &tramp);
+        h.attach(detour);
+        REQUIRE(detour.hook() == true); // normal 5-byte detour impossible, hotpatch fallback succeeds
+
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == std::vector<uint8_t>{0xEB, 0x00});
+        REQUIRE(readBytes(h.uc, fnAddr + 2, 1)[0] == 0xE9);
+
+        auto hooked = h.run(fnAddr, tramp);
+        REQUIRE(hooked.hitCount == 1);
+        REQUIRE(hooked.trace.visited(X86Harness::kCallbackAddr));
+
+        REQUIRE(detour.unHook() == true);
+        REQUIRE(h.alloc->liveAllocCount() == 0);
+        REQUIRE(readBytes(h.uc, fnAddr - 5, 5) == before);
+        REQUIRE(readBytes(h.uc, fnAddr, 2) == fnBytes);
+        REQUIRE(readBytes(h.uc, fnAddr + 2, padding.size()) == padding);
+        REQUIRE(h.run(fnAddr).hitCount == 0);
+    }
+
+    SECTION("DefaultDetourAllocator supports 8- and 16-byte bounded allocations for hotpatch slots") {
+        PLH::DefaultDetourAllocator alloc;
+        if (alloc.supportsBoundedAllocation()) {
+            const uint64_t anchor = reinterpret_cast<uint64_t>(&alloc);
+            auto holder = alloc.allocate(8, 8, anchor, 0x7ff80000ULL);
+            REQUIRE(holder.has_value());
+            REQUIRE((*holder & 7ULL) == 0);
+
+            auto stub = alloc.allocate(16, 8, anchor, 0x7ff80000ULL);
+            REQUIRE(stub.has_value());
+            REQUIRE((*stub & 7ULL) == 0);
+
+            REQUIRE(!alloc.allocate(32, 8, anchor, 0x7ff80000ULL).has_value());
+
+            alloc.free(*stub, 16);
+            alloc.free(*holder, 8);
+        }
+    }
+}

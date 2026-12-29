@@ -23,6 +23,9 @@ public:
     Mode getArchType() const override;
 
 protected:
+    bool hookDefault(const insts_t& insts);
+    bool hookHotpatch(const insts_t& insts);
+
     bool fixSpecialCases(insts_t& prologue);
     bool fixCallRoutineReturningSP(Instruction& callInst, const insts_t& routine);
     bool fixCallInlineReturningSP(Instruction& callInst);
