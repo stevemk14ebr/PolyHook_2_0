@@ -49,7 +49,7 @@ I provide directions below for how to setup the visual studio cmake environment 
 ### Visual Studio 2022
 An up to date visual studio is required. First clone the project and perform submodule init as above. Do not run the cmake commands, instead:
 
-Open VS 2022, go to file->open->cmake.. this will load the project and start cmake generation. Next goto cmake->build all or cmake->build, you can also set a startup item and release mode to use the play button (do not use the install target). Capstone, Zydis, and asmjit are set to automatically build and link, you DO NOT need to build them seperately.
+Open VS 2022, go to file->open->cmake.. this will load the project and start cmake generation. Next goto cmake->build all or cmake->build, you can also set a startup item and release mode to use the play button (do not use the install target). Zydis, asmjit, and asmtk are set to automatically build and link, you DO NOT need to build them seperately.
 
 ### Documentation
 https://stevemk14ebr.github.io/PolyHook_2_0/ & Read the Tests!
@@ -57,10 +57,10 @@ https://stevemk14ebr.github.io/PolyHook_2_0/ & Read the Tests!
 I've setup an example project to show how to use this as a static library. You should clear your cmake cache between changing these options. The dll is built with the cmake option to export all symbols. This is different from the typical windows DLL where things are manually exported via declspec(dllexport), instead it behaves how linux dlls do with all symbols exported by default. This style should make it easier to maintain the code, the downside is there are many exports but i don't care.
 
 # Features
-0) Both capstone and zydis are supported as disassembly backends and are fully abstracted.
+0) Zydis is used as the disassembly backend.
 1) Inline hook (x86/x64 Detour)
     - Places a jmp to a callback at the prologue, and then allocates a trampoline to continue execution of the original function
-    - Operates entirely on an intermediate instruction object, disassembler engine is swappable, capstone included by default
+    - Operates entirely on an intermediate instruction object, independent of the disassembler engine
     - Can JIT callback for when calling conv is unknown at compile time (see ILCallback.cpp)
     - Follows already hooked functions
     - Resolves indirect calls such as through the iat and hooks underlying function
